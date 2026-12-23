@@ -48,26 +48,6 @@ object Img {
         Tmdb.art(c, title, kind) { a -> if (a.logo.isNotEmpty()) cb(artLogoBig(a.logo)) }
     }
 
-    /** Pré-carga das capas dos cartões: pergunta ao TMDB (fila de baixa prioridade) e já baixa a imagem. */
-    fun prefetchCards(c: Context, cards: List<Card>, w: Int, h: Int) {
-        val app = c.applicationContext
-        for (cd in cards) {
-            if (cd.kind == K_LIVE) continue
-            val t = cardTitle(cd)
-            val k = cardKind(cd)
-            Tmdb.info(app, t, k, 0) { }   // já deixa nome, ano, duração, gêneros e sinopse prontos para o destaque
-            Tmdb.basic(app, t, k, 0) { b ->
-                val u = if (b.poster.isNotEmpty()) tmdbCard(b.poster) else if (cd.poster.isNotEmpty()) card(cd.poster) else ""
-                if (u.isNotEmpty()) app.imageLoader.enqueue(ImageRequest.Builder(app).data(u).size(w, h).allowRgb565(true).build())
-            }
-        }
-    }
-
-    // banners/logos que já terminaram de baixar e decodificar (estão na memória): entram no cartão na mesma hora, sem atraso
-    private val warmed = HashSet<String>()
-
-    fun isWarm(u: String): Boolean = u.isNotEmpty() && warmed.contains(u)
-
     /** Baixa e decodifica a imagem em segundo plano no tamanho em que o cartão vai usar. */
     fun warm(c: Context, u: String, w: Int, h: Int) {
         if (u.isEmpty()) return

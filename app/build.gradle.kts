@@ -8,7 +8,7 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "br.com.streamhub"
+        applicationId = "br.com.streamhub.canais"
         minSdk = 23
         targetSdk = 34
         versionCode = 81
