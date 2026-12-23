@@ -6,6 +6,9 @@ import coil.request.ImageRequest
 
 /** Escolhe o tamanho certo de cada imagem: capas leves e banners em HD. */
 object Img {
+    private val warmed = HashSet<String>()
+    fun isWarm(u: String): Boolean = u.isNotEmpty() && warmed.contains(u)
+
     private val tmdb = Regex("(image\\.tmdb\\.org/t/p/)[^/]+/")
 
     private fun isTmdb(u: String) = u.contains("image.tmdb.org/t/p/")
