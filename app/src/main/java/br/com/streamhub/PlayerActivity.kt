@@ -214,8 +214,6 @@ class PlayerActivity : Activity() {
     companion object {
         private const val SMART_MAX = 3                 // trocas automáticas por episódio
         private const val SMART_COOLDOWN_MS = 18_000L   // tempo mínimo entre duas trocas
-        private const val LIVE_STALL_MS = 7_000L        // canal ao vivo preso carregando por mais que isso = reconecta
-        private const val LIVE_RETRIES = 3              // reconexões por link antes de ir para o link reserva
 
         fun start(c: Context, key: String, title: String, poster: String, url: String, kind: Int, grp: String = "", fromCh: Boolean = false) {
             c.startActivity(Intent(c, PlayerActivity::class.java)
@@ -332,7 +330,7 @@ class PlayerActivity : Activity() {
     private var fillRun: Runnable = Runnable { }
 
     // ---------- canal ao vivo: reconexão silenciosa e link reserva ----------
-    private var liveTries = 0                   // reconexões já feitas no link atual
+    private val triedUrls = HashSet<String>()   // rotas já usadas desde a última vez que o canal ficou estável
     private var readySince = 0L                 // desde quando o canal está tocando sem parar
     private val triedKeys = HashSet<String>()   // fontes do mesmo canal já usadas
     private var sigBackup = false               // o aviso na tela é o de "sinal reserva"
@@ -368,12 +366,12 @@ class PlayerActivity : Activity() {
                 if (kind == K_LIVE && p.playbackState == Player.STATE_BUFFERING) {
                     val now = SystemClock.uptimeMillis()
                     if (bufSince == 0L) bufSince = now
-                    else if (now - bufSince > LIVE_STALL_MS && p.playWhenReady) { bufSince = 0L; liveRecover(p) }
+                    else if (now - bufSince > RouteQueue.BUFFER_LIMIT_MS && p.playWhenReady) { bufSince = 0L; liveRecover(p) }
                 } else bufSince = 0L
                 // tocando sem parar há 10 s: o canal está estável, zera a contagem de reconexões
                 if (kind == K_LIVE && p.playbackState == Player.STATE_READY && p.playWhenReady) {
                     val now = SystemClock.uptimeMillis()
-                    if (readySince == 0L) readySince = now else if (now - readySince > 10_000L) liveTries = 0
+                    if (readySince == 0L) readySince = now else if (now - readySince > RouteQueue.STABLE_MS) { triedUrls.clear(); triedKeys.clear() }
                 } else readySince = 0L
                 if (kind == K_LIVE) liveStallCheck(p)
             }
@@ -809,12 +807,13 @@ class PlayerActivity : Activity() {
         triedIdx.clear()
         vidW = 0
         vidH = 0
-        if (url.contains("/live/") && url.endsWith(".m3u8")) {
-            // .ts começa a tocar bem mais rápido que .m3u8
-            cands.add(MediaItem.fromUri(url.removeSuffix(".m3u8") + ".ts"))
-            cands.add(MediaItem.fromUri(url))
+        if (kind == K_LIVE) {
+            for (u in RouteQueue.routes(url)) {
+                val item = MediaItem.Builder().setUri(u)
+                if (RouteQueue.isHls(u)) item.setMimeType(MimeTypes.APPLICATION_M3U8)
+                cands.add(item.build())
+            }
         } else cands.add(MediaItem.fromUri(url))
-        if (kind == K_LIVE) cands.add(MediaItem.Builder().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build())
     }
 
     override fun onStart() {
@@ -924,6 +923,13 @@ class PlayerActivity : Activity() {
         })
         p.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
+                if (kind == K_LIVE) {
+                    if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                        p.seekToDefaultPosition()   // só ficou para trás do ao vivo: não é falha da rota
+                        p.prepare()
+                    } else liveRecover(p)
+                    return
+                }
                 val net = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
@@ -951,25 +957,11 @@ class PlayerActivity : Activity() {
                     idx++
                     prevState = Player.STATE_IDLE
                     startCand(p, at)
-                } else if (kind == K_LIVE && liveTries < LIVE_RETRIES) {
-                    // todos os formatos do link falharam: reconecta o MESMO canal, só com um aviso discreto no canto
-                    liveTries++
-                    idx = 0
-                    showSignal("Reconectando sinal… $liveTries/$LIVE_RETRIES")
-                    retryRun?.let { ui.removeCallbacks(it) }
-                    val r = Runnable { retryRun = null; if (player === p) startCand(p, C.TIME_UNSET) }
-                    retryRun = r
-                    ui.postDelayed(r, 1200)
-                } else if (kind == K_LIVE && switchToBackup(p)) {
-                    // esgotou as 3 reconexões: já está no link reserva do mesmo canal
                 } else if (smartSwitch(true)) {
                     // 1080p com erro de mídia/decodificador: já está trocando o modo de reprodução (aviso na tela)
                 } else {
-                    if (kind == K_LIVE) liveGiveUp(p)
-                    else {
-                        err.text = "Não foi possível reproduzir.\n" + (error.message ?: "")
-                        err.visibility = View.VISIBLE
-                    }
+                    err.text = "Não foi possível reproduzir.\n" + (error.message ?: "")
+                    err.visibility = View.VISIBLE
                 }
             }
 
@@ -1020,7 +1012,7 @@ class PlayerActivity : Activity() {
         view.player = p
         view.resizeMode = modes[aspect]
         player = p
-        idx = if (resumeIdx in cands.indices) resumeIdx else 0
+        idx = if (resumeIdx in cands.indices) resumeIdx else freeRoute() ?: 0
         resumeIdx = -1
         prevState = Player.STATE_IDLE
         val saved = if (kind != K_LIVE) Store.getPos(this, key) else 0L
@@ -1074,7 +1066,7 @@ class PlayerActivity : Activity() {
 
     /** Anota uma travada ou uma rajada de quadros perdidos; 3 em 1 minuto reforçam o anti-travas sozinho. */
     private fun noteTrouble() {
-        if (!Store.antiFreeze(this)) return
+        if (kind == K_LIVE || !Store.antiFreeze(this)) return   // ao vivo: engasgo curto não troca de rota
         val now = SystemClock.uptimeMillis()
         troubles.add(now)
         troubles.removeAll { now - it > 60000 }
@@ -1120,7 +1112,7 @@ class PlayerActivity : Activity() {
         if (st == Player.STATE_READY && p.playWhenReady) {
             val pos = p.currentPosition
             if (pos != lastPos) { lastPos = pos; posSince = now }
-            else if (now - posSince > 8000L) { posSince = now; liveRecover(p) }
+            else if (now - posSince > RouteQueue.STALL_MS) { posSince = now; liveRecover(p) }
         } else { lastPos = -1L; posSince = now }
         // 2) a transmissão acabou (lista/servidor encerrou o fluxo)
         if (st == Player.STATE_ENDED) {
@@ -1136,12 +1128,14 @@ class PlayerActivity : Activity() {
 
     /** Tudo falhou: em vez de deixar o canal parado, avisa no canto e começa uma nova rodada (link principal e reservas) em 15 s, sem parar. */
     private fun liveGiveUp(p: ExoPlayer) {
+        stopRoute(p)
         showSignal("Sem sinal — tentando de novo em 15 s…")
         slowRun?.let { ui.removeCallbacks(it) }
         val r = Runnable {
             slowRun = null
             if (player === p && kind == K_LIVE) {
-                liveTries = 0
+                RouteQueue.clear(triedUrls)
+                triedUrls.clear()
                 triedKeys.clear()
                 Session.catalog?.byKey?.get(key)?.let { url = it.url }   // volta ao link principal
                 buildCands()
@@ -1155,42 +1149,71 @@ class PlayerActivity : Activity() {
         ui.postDelayed(r, 15_000L)
     }
 
-    /** Canal preso carregando: reconecta o mesmo link até [LIVE_RETRIES] vezes; esgotado, vai para o link reserva. */
-    private fun liveRecover(p: ExoPlayer) {
-        if (liveTries < LIVE_RETRIES) {
-            liveTries++
-            showSignal("Reconectando sinal… $liveTries/$LIVE_RETRIES")
-            lastSeekAt = SystemClock.uptimeMillis()   // a reconexão em si não conta como travada
-            prevState = Player.STATE_IDLE
-            startCand(p, C.TIME_UNSET)   // mesmo stream; prepare() + play() sem fechar a tela
-        } else if (!switchToBackup(p)) {
-            liveGiveUp(p)
+    /** Encerra a sessão atual antes de abrir outra (o plano só permite 1 conexão). */
+    private fun stopRoute(p: ExoPlayer) {
+        p.stop()
+        p.clearMediaItems()
+        bufSince = 0L
+        readySince = 0L
+        lastPos = -1L
+    }
+
+    /** Primeira rota da fila que ainda não foi usada e não está de castigo; null se não há. */
+    private fun freeRoute(): Int? {
+        val now = SystemClock.uptimeMillis()
+        return cands.indices.firstOrNull { i ->
+            val u = cands[i].localConfiguration?.uri?.toString().orEmpty()
+            u !in triedUrls && !RouteQueue.cooling(u, now)
         }
     }
 
-    /**
-     * Troca para outra fonte do MESMO canal (nome-base igual na lista, ignorando FHD/HD/SD/4K/H265/[ALT]/[RESERVA]/servidor).
-     * Mantém o canal na tela (número, nome, favoritos); só o link de reprodução muda. false = não há mais link reserva.
-     */
-    private fun switchToBackup(p: ExoPlayer): Boolean {
-        if (kind != K_LIVE) return false
-        val cat = Session.catalog
-        val cur = cat?.byKey?.get(key)
+    /** Nível 2: outro canal equivalente da lista (FHD/HD/SD/ALT). Devolve a rota a usar. */
+    private fun nextEquivalent(): Int? {
+        val cat = Session.catalog ?: return null
+        val cur = cat.byKey[key] ?: return null
         triedKeys.add(key)
-        val alt = ChannelBackup.next(cat, cur, triedKeys) ?: return false
-        triedKeys.add(alt.key)
-        url = alt.url
-        buildCands()
-        liveTries = 0
-        bufSince = 0L
-        readySince = 0L
-        prevState = Player.STATE_IDLE
-        lastSeekAt = SystemClock.uptimeMillis()
-        showSignal("Alternado para sinal reserva", true)
+        while (true) {
+            val alt = ChannelBackup.next(cat, cur, triedKeys) ?: return null
+            triedKeys.add(alt.key)
+            url = alt.url
+            buildCands()
+            freeRoute()?.let { return it }
+        }
+    }
+
+    /** Falha real no canal ao vivo: passa para a próxima candidata (nível 1 e depois nível 2). */
+    private fun liveRecover(p: ExoPlayer) {
+        if (retryRun != null || slowRun != null) return   // já há uma troca a caminho
+        val failed = cands.getOrNull(idx)?.localConfiguration?.uri?.toString().orEmpty()
+        triedUrls.add(failed)
+        RouteQueue.fail(failed, SystemClock.uptimeMillis())
+        stopRoute(p)
+        var backup = false
+        var next = freeRoute()
+        if (next == null) {
+            next = nextEquivalent()
+            backup = next != null
+        }
+        if (next == null) {
+            liveGiveUp(p)
+            return
+        }
+        idx = next
+        val u = cands[idx].localConfiguration?.uri?.toString().orEmpty()
+        val tipo = (if (RouteQueue.isHls(u)) "HLS" else "TS") + (if (u.contains("raidenplay2.top")) " · DNS 2" else "")
+        showSignal(if (backup) "Alternando rota (sinal reserva · $tipo)…" else "Alternando rota ($tipo)…", backup)
         err.visibility = View.GONE
-        startCand(p, C.TIME_UNSET)
-        liveTech.text = techText()
-        return true
+        val r = Runnable {
+            retryRun = null
+            if (player === p) {
+                lastSeekAt = SystemClock.uptimeMillis()
+                prevState = Player.STATE_IDLE
+                startCand(p, C.TIME_UNSET)
+                liveTech.text = techText()
+            }
+        }
+        retryRun = r
+        ui.postDelayed(r, RouteQueue.SWITCH_DELAY_MS)   // dá tempo de o servidor liberar a conexão anterior
     }
 
     /** Vídeo em 1080p (ou maior) tocando agora. */
@@ -1315,6 +1338,7 @@ class PlayerActivity : Activity() {
                     .build()
             ).build()
         }
+        stopRoute(p)
         p.setMediaItem(mi, pos)
         p.prepare()
         p.playWhenReady = true
@@ -1787,8 +1811,11 @@ class PlayerActivity : Activity() {
         buildCands()
         err.visibility = View.GONE
         // canal novo (zapping): zera reconexões e a lista de links reserva já usados
-        liveTries = 0
         triedKeys.clear()
+        triedUrls.clear()
+        retryRun?.let { ui.removeCallbacks(it) }
+        retryRun = null
+        idx = freeRoute() ?: 0
         sigBackup = false
         slowRun?.let { ui.removeCallbacks(it) }
         slowRun = null
