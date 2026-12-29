@@ -80,6 +80,7 @@
           <div><label>Nome do cliente</label><input id="f_cliente"></div>
           <div><label>Validade</label><input id="f_validade" type="date"></div>
           <div><label>Situação</label><select id="f_ativo"><option value="1">Ativo</option><option value="0">Bloqueado</option></select></div>
+          <div><label>Nome da lista (aparece no app)</label><input id="f_lista" placeholder="Ex.: Lista Premium"></div>
           <div><label>Servidor (Xtream)</label><input id="f_servidor" placeholder="http://servidor:porta"></div>
           <div><label>Usuário</label><input id="f_usuario" autocomplete="off"></div>
           <div><label>Senha</label><input id="f_senha" autocomplete="off"></div>
@@ -174,7 +175,7 @@ function renderClientes(){
   }
 }
 
-const F=["id","cliente","validade","ativo","servidor","usuario","senha","url"];
+const F=["id","cliente","validade","ativo","lista","servidor","usuario","senha","url"];
 function editar(id){ const a=aparelhos[id]; $("ftitle").textContent="Editar cliente";
   $("f_id").value=id; $("f_id").readOnly=true;
   for(const k of F.slice(1)){ $("f_"+k).value = k==="ativo" ? (a.ativo?"1":"0") : (a[k]||""); }
@@ -187,6 +188,7 @@ $("fsave").onclick=async()=>{
   if(!/^DNET-[0-9A-F]{8}$/.test(id)){ $("ferr").textContent="ID inválido. Use o formato DNET-XXXXXXXX (aparece na TV)."; return; }
   if(!$("f_validade").value){ $("ferr").textContent="Informe a validade."; return; }
   const data={ ativo:$("f_ativo").value==="1", validade:$("f_validade").value, cliente:$("f_cliente").value.trim(),
+    lista:$("f_lista").value.trim(),
     servidor:$("f_servidor").value.trim(), usuario:$("f_usuario").value.trim(), senha:$("f_senha").value.trim(), url:$("f_url").value.trim() };
   try{ await setDoc(doc(db,"aparelhos",id),data); limpar(); $("ferr").textContent="Salvo ✓"; }
   catch(e){ $("ferr").textContent= e.code==="permission-denied" ? "Sem permissão para gravar. Entre com "+ADMIN_EMAIL+"." : "Erro ao salvar: "+(e.code||e.message); }

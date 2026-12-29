@@ -39,7 +39,7 @@ object Presence {
             val f = JSONObject(text).optJSONObject("fields") ?: JSONObject()
             fun s(k: String): String = f.optJSONObject(k)?.optString("stringValue", "")?.trim().orEmpty()
             val ativo = f.optJSONObject("ativo")?.optBoolean("booleanValue", false) ?: false
-            return Aparelho(License.Entry(ativo, s("validade"), s("cliente"), s("servidor"), s("usuario"), s("senha"), s("url")), date)
+            return Aparelho(License.Entry(ativo, s("validade"), s("cliente"), s("servidor"), s("usuario"), s("senha"), s("url"), s("lista")), date)
         } finally {
             con.disconnect()
         }

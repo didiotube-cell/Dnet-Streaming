@@ -47,6 +47,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+const val RELOAD_EXTRA = "reload"
+
 class CatVH(val root: LinearLayout, val icon: ImageView, val name: TextView) : RecyclerView.ViewHolder(root)
 
 /** Cartão de canal: número, logo, nome, programa no ar, barra de progresso, % e horário. Um único foco por cartão. */
@@ -70,6 +72,12 @@ class ChVH(
  */
 class ChannelsActivity : Activity() {
 
+    /** A tela é singleTask: quando a lista muda por cima dela (player, filmes), ela é refeita aqui. */
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(RELOAD_EXTRA, false)) recreate()
+    }
+
     private val BLUE = 0xFF4D8DFF.toInt()
     private val BLUE_L = 0xFF8FB4FF.toInt()
     private val PURPLE = 0xFF7B4DFF.toInt()
@@ -91,6 +99,9 @@ class ChannelsActivity : Activity() {
     private lateinit var playerFrame: FrameLayout
     private lateinit var muteBtn: ImageView
     private lateinit var previewTag: TextView
+    private lateinit var accName: TextView
+    private lateinit var accList: TextView
+    private lateinit var accDate: TextView
     private lateinit var playingTag: TextView
     private lateinit var hint: TextView
     private lateinit var searchBtn: View
@@ -333,7 +344,11 @@ class ChannelsActivity : Activity() {
         val right = LinearLayout(this)
         right.orientation = LinearLayout.VERTICAL
         val rh = label("PREVIEW EM TEMPO REAL")
-        right.addView(rh, LinearLayout.LayoutParams(Ui.MATCH, head))
+        val rhRow = LinearLayout(this)
+        rhRow.gravity = Gravity.CENTER_VERTICAL
+        rhRow.addView(rh, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
+        rhRow.addView(accountBox(), LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP))
+        right.addView(rhRow, LinearLayout.LayoutParams(Ui.MATCH, head))
 
         val ph = minOf(rightW * 9 / 16, H - dp(14f + 16f + 56f + 34f + 176f)).coerceAtLeast(dp(120f))
         val pArea = FrameLayout(this)
@@ -480,6 +495,43 @@ class ChannelsActivity : Activity() {
         restoreLast()
         focusChannels()
         Net.ui.postDelayed(tickRun, 30000)
+    }
+
+    // ---------- perfil, lista ativa e validade (canto superior direito) ----------
+    private fun accountBox(): View {
+        fun line(sp: Float, bold: Boolean, color: Int) = Ui.text(this, "", sp, bold, color).apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            maxWidth = dp(190f)
+            includeFontPadding = false
+        }
+        val box = LinearLayout(this)
+        box.gravity = Gravity.CENTER_VERTICAL
+        box.setPadding(dp(10f), dp(5f), dp(12f), dp(5f))
+        box.background = sh(0x14FFFFFF, 12f, 0x22FFFFFF, 1f)
+        box.addView(ProfileUi.icon(this, R.drawable.pf_person, 22f, BLUE_L))
+        val col = LinearLayout(this)
+        col.orientation = LinearLayout.VERTICAL
+        col.setPadding(dp(8f), 0, 0, 0)
+        accName = line(12f, true, Color.WHITE)
+        accList = line(10.5f, false, SOFT)
+        accDate = line(10.5f, false, GOLD)
+        col.addView(accName)
+        col.addView(accList)
+        col.addView(accDate)
+        box.addView(col)
+        paintAccount()
+        return box
+    }
+
+    /** Também é chamado a cada conferência com o painel (nome e validade mudam na hora). */
+    fun paintAccount() {
+        if (!this::accName.isInitialized) return
+        val e = License.entry(this)
+        val local = e == null || !e.hasSource()
+        accName.text = e?.cliente?.ifEmpty { null } ?: "Meu perfil"
+        accList.text = "Lista: " + (if (local) Session.info?.name.orEmpty() else ListSync.listName(e!!))
+        accDate.text = License.accessText(e?.validade.orEmpty())
     }
 
     // ---------- som e busca ----------

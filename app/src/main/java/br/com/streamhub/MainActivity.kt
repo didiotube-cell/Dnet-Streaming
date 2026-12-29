@@ -30,6 +30,10 @@ class MainActivity : Activity() {
     private lateinit var network: TextView
     private var loading = false
     private var opened = false
+    private var failed = false
+
+    /** Na tela de erro/bloqueio, confere sozinho a cada 30 s: ativou ou corrigiu no painel, o app entra. */
+    private val autoRetry = Runnable { load(true) }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -157,6 +161,12 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (opened) finish()   // voltou da tela de canais: sai do app
+        else if (failed) load(true)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        Net.ui.removeCallbacks(autoRetry)
     }
 
     /** [titulo] vazio de erro = carregando (só o cartão com o ID e o aviso). */
@@ -171,10 +181,11 @@ class MainActivity : Activity() {
         if (erro) retry.requestFocus()
     }
 
-    private fun load() {
+    private fun load(silent: Boolean = false) {
         if (loading) return
         loading = true
-        show("Carregando…", "Conferindo seu acesso.", false)
+        Net.ui.removeCallbacks(autoRetry)
+        if (!silent) show("Carregando…", "Conferindo seu acesso.", false)
         val app = applicationContext
         Net.bg.execute {
             var error = ""
@@ -192,14 +203,11 @@ class MainActivity : Activity() {
                 } else {
                     LicenseGuard.blocked = null
                     val e = r.entry
-                    info = if (e != null && e.hasSource()) {
-                        val type = if (e.servidor.isEmpty() && e.url.isNotEmpty()) "m3u" else "xtream"
-                        ListInfo("lic", e.cliente, type, e.servidor, e.usuario, e.senha, e.url)
-                    } else Store.lists(app).firstOrNull()
+                    info = if (e != null && e.hasSource()) ListSync.listFor(e) else Store.lists(app).firstOrNull()
                     val i = info
                     if (i == null) error = "Nenhuma lista cadastrada para este aparelho."
                     else {
-                        catalog = Loader.build(app, i, false)
+                        catalog = ListSync.download(app, i).first
                         if (catalog == null || catalog.live.isEmpty()) error = "A lista não trouxe canais."
                     }
                 }
@@ -209,12 +217,15 @@ class MainActivity : Activity() {
             Net.ui.post {
                 loading = false
                 if (isFinishing) return@post
-                if (error.isNotEmpty()) {
+                failed = error.isNotEmpty()
+                if (failed) {
+                    Net.ui.postDelayed(autoRetry, 30_000L)
                     val detalhe = if (error.startsWith("Acesso") || error.startsWith("Aparelho"))
                         "Sua assinatura ou período de teste expirou ou não está ativo."
                     else "Confira sua internet e tente novamente."
-                    show("⚠ $error", detalhe, true)
+                    if (!silent || title.text.toString() != "⚠ $error") show("⚠ $error", detalhe, true)
                 } else {
+                    ListSync.reset()
                     Session.info = info
                     Session.catalog = catalog
                     Store.setActive(app, info!!.id)

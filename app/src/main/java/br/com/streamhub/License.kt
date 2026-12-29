@@ -28,7 +28,8 @@ object License {
 
     class Entry(
         val ativo: Boolean, val validade: String, val cliente: String,
-        val servidor: String, val usuario: String, val senha: String, val url: String
+        val servidor: String, val usuario: String, val senha: String, val url: String,
+        val lista: String = ""   // nome da lista (só para mostrar na tela)
     ) {
         /** O Gist trouxe algum dado de lista para este ID? */
         fun hasSource(): Boolean = servidor.isNotEmpty() || url.isNotEmpty() || usuario.isNotEmpty() || senha.isNotEmpty()
@@ -140,7 +141,7 @@ object License {
 
     private fun toEntry(o: JSONObject) = Entry(
         flag(field(o, "ativo")), str(o, "validade"), str(o, "cliente"),
-        str(o, "servidor"), str(o, "usuario"), str(o, "senha"), str(o, "url")
+        str(o, "servidor"), str(o, "usuario"), str(o, "senha"), str(o, "url"), str(o, "lista")
     )
 
     private fun lookup(root: JSONObject, target: String): JSONObject? {
@@ -169,7 +170,7 @@ object License {
     // ---------- licença salva ----------
     private fun save(c: Context, e: Entry) {
         val o = JSONObject().put("ativo", e.ativo).put("validade", e.validade).put("cliente", e.cliente)
-            .put("servidor", e.servidor).put("usuario", e.usuario).put("senha", e.senha).put("url", e.url)
+            .put("servidor", e.servidor).put("usuario", e.usuario).put("senha", e.senha).put("url", e.url).put("lista", e.lista)
         prefs(c).edit().putString("entry", o.toString()).putLong("last_ok", System.currentTimeMillis()).apply()
     }
 
@@ -211,7 +212,8 @@ object License {
                 if (r.serverTime > 0) now = r.serverTime   // usa a hora do servidor quando ela vem
                 val root = JSONObject(r.body.trim().trimStart('\uFEFF'))
                 found = findEntry(root, id)
-                read = true
+                // com o painel fora do ar, não achar no Gist não quer dizer que o aparelho foi removido
+                read = found != null || fsOk || !Cloud.configured
             } catch (e: Exception) {
                 // sem rede, resposta inválida ou Gist fora do ar: se o painel respondeu, vale a resposta dele; senão cai na licença salva (24h)
                 read = fsOk
@@ -257,11 +259,11 @@ object License {
 }
 
 /**
- * Monitor de licença em tempo real: enquanto uma tela do app está ativa, confere o Gist a cada 60 segundos
+ * Monitor de licença em tempo real: enquanto uma tela do app está ativa, confere o Gist a cada 30 segundos
  * (e na hora em que a tela volta). Se o ID vencer, for bloqueado ou removido, derruba o uso imediatamente.
  */
 object LicenseGuard {
-    private const val INTERVAL_MS = 60_000L
+    private const val INTERVAL_MS = 30_000L
 
     /** Último motivo de bloqueio (fica até uma conferência voltar OK). */
     @Volatile var blocked: License.Result? = null
@@ -269,6 +271,9 @@ object LicenseGuard {
     private var cur: Activity? = null
     private var onBlocked: ((License.Result) -> Unit)? = null
     private var checking = false
+
+    /** Tela do app que está aberta agora (null = app em segundo plano). */
+    fun current(): Activity? = cur
 
     private val tick = object : Runnable {
         override fun run() {
@@ -285,6 +290,7 @@ object LicenseGuard {
         Net.ui.removeCallbacks(tick)
         val b = blocked
         if (b != null) { onBlocked(b); return }
+        ListSync.applyReady(act)
         if (immediate) checkNow()
         Net.ui.postDelayed(tick, INTERVAL_MS)
     }
@@ -309,6 +315,9 @@ object LicenseGuard {
                 checking = false
                 if (r.status == License.Status.OK) {
                     blocked = null
+                    val a = cur
+                    val e = r.entry
+                    if (a != null && e != null && !a.isFinishing) ListSync.onChecked(a, e)
                 } else {
                     blocked = r
                     val a = cur
