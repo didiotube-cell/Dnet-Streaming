@@ -86,7 +86,7 @@ class ChannelsActivity : Activity() {
     private lateinit var catRv: RecyclerView
     private lateinit var chRv: RecyclerView
     private lateinit var emptyTxt: TextView
-    private lateinit var gridLabel: TextView
+    private lateinit var gridLabel: View   // abas Canais | Filmes | Séries
     private lateinit var previewView: PlayerView
     private lateinit var playerFrame: FrameLayout
     private lateinit var muteBtn: ImageView
@@ -268,8 +268,15 @@ class ChannelsActivity : Activity() {
         val mh = LinearLayout(this)
         mh.orientation = LinearLayout.HORIZONTAL
         mh.gravity = Gravity.CENTER_VERTICAL
-        gridLabel = label("GRADE DE CANAIS")
-        gridLabel.setPadding(dp(4f), 0, 0, 0)
+        val tabs = LinearLayout(this)
+        tabs.orientation = LinearLayout.HORIZONTAL
+        tabs.gravity = Gravity.CENTER_VERTICAL
+        val tabCanais = Ui.navTab(this, "Canais") { focusChannels() }
+        tabCanais.setTextColor(GOLD)
+        tabs.addView(tabCanais)
+        tabs.addView(Ui.navTab(this, "Filmes") { VodActivity.start(this, K_MOVIE) })
+        tabs.addView(Ui.navTab(this, "Séries") { VodActivity.start(this, K_SERIES) })
+        gridLabel = tabs
         mh.addView(gridLabel, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
         val sb = ImageView(this)
         sb.setImageResource(R.drawable.si_search)

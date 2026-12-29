@@ -11,8 +11,8 @@ android {
         applicationId = "br.com.streamhub.canais"
         minSdk = 23
         targetSdk = 34
-        versionCode = 95
-        versionName = "10.2"
+        versionCode = 96
+        versionName = "10.3"
     }
 
     // chave fixa: cada APK novo instala por cima do anterior
