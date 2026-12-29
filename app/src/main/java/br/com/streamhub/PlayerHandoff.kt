@@ -1,9 +1,14 @@
 package br.com.streamhub
 
 import android.content.Context
+import androidx.media3.common.C
 import android.os.Looper
 import android.os.MessageQueue
+import androidx.media3.common.MediaItem
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -33,13 +38,50 @@ object PlayerHandoff {
         return b.build()
     }
 
+    /** Buffer do ao vivo com anti-travas (o mesmo na prévia e na tela cheia). */
+    fun steadyLiveControl(lv: Int): DefaultLoadControl {
+        val b = DefaultLoadControl.Builder()
+        b.setBufferDurationsMs(intArrayOf(25000, 30000, 40000)[lv], intArrayOf(50000, 60000, 70000)[lv],
+            intArrayOf(800, 1000, 1200)[lv], intArrayOf(2500, 3000, 3500)[lv])
+        val heap = Runtime.getRuntime().maxMemory()
+        val bytes = intArrayOf(48, 64, 80)[lv].toLong() * 1024 * 1024
+        b.setTargetBufferBytes(minOf(bytes, heap * 35 / 100).toInt())
+        b.setPrioritizeTimeOverSizeThresholds(heap >= 192L * 1024 * 1024)
+        return b.build()
+    }
+
+    /** Repete só o trecho que falhou, com espera curta e progressiva, enquanto o buffer toca. */
+    private class LivePolicy : DefaultLoadErrorHandlingPolicy(6) {
+        override fun getRetryDelayMsFor(info: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            val code = (info.exception as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            if (code == 401 || code == 403 || code == 429) return C.TIME_UNSET
+            if (super.getRetryDelayMsFor(info) == C.TIME_UNSET) return C.TIME_UNSET
+            return longArrayOf(500, 1000, 2000, 3000)[minOf(info.errorCount - 1, 3)]
+        }
+    }
+
+    fun sources(live: Boolean): DefaultMediaSourceFactory {
+        val f = DefaultMediaSourceFactory(if (live) httpFactory().setReadTimeoutMs(10000) else httpFactory())
+        if (live) f.setLoadErrorHandlingPolicy(LivePolicy())
+        return f
+    }
+
+    /** Com anti-travas, fica 15 a 25 s atrás do ao vivo (se a playlist permitir) sem acelerar para alcançar. */
+    fun liveItem(mi: MediaItem, af: Boolean, level: Int): MediaItem = if (!af) mi else mi.buildUpon().setLiveConfiguration(
+        MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(15000L + 5000L * level)
+            .setMinPlaybackSpeed(1f).setMaxPlaybackSpeed(1f).build()).build()
+
+    /** Player da prévia com a mesma configuração da tela cheia. */
+    fun previewPlayer(c: Context): ExoPlayer =
+        build(c.applicationContext, true, if (Store.antiFreeze(c)) steadyLiveControl(Store.antiLevel(c).coerceIn(0, 2)) else fastLoadControl(true))
+
     fun httpFactory(): DefaultHttpDataSource.Factory = DefaultHttpDataSource.Factory()
         .setUserAgent(UA)
         .setAllowCrossProtocolRedirects(true)
         .setConnectTimeoutMs(15000)
         .setReadTimeoutMs(25000)
 
-    private fun build(app: Context, live: Boolean): ExoPlayer {
+    private fun build(app: Context, live: Boolean, control: DefaultLoadControl = fastLoadControl(live)): ExoPlayer {
         val ts = DefaultTrackSelector(app)
         ts.setParameters(ts.buildUponParameters().setViewportSizeToPhysicalDisplaySize(app, true))
         val rf = DefaultRenderersFactory(app)
@@ -49,8 +91,8 @@ object PlayerHandoff {
         return ExoPlayer.Builder(app)
             .setRenderersFactory(rf)
             .setTrackSelector(ts)
-            .setLoadControl(fastLoadControl(live))
-            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory()))
+            .setLoadControl(control)
+            .setMediaSourceFactory(sources(live))
             .setHandleAudioBecomingNoisy(true)
             .build()
     }

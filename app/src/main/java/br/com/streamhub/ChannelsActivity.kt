@@ -1,5 +1,6 @@
 package br.com.streamhub
 
+import android.os.SystemClock
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Color
@@ -719,16 +720,84 @@ class ChannelsActivity : Activity() {
 
         override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
             if (player !== p) return
-            val x = previewItem ?: return
-            val cur = ChannelBackup.current(x, x.url) ?: return
+            if (error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                p.seekToDefaultPosition(); p.prepare(); return
+            }
+            if (error.errorCode in 4001..4999 && recovery.nextVariant()) return
+            val http = (error.cause as? androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException)?.responseCode ?: 0
+            coordinator.onError(error.errorCode, http, SystemClock.uptimeMillis())
+        }
+    }
+
+    // ---------- recuperação da prévia (mesmo coordenador da tela cheia) ----------
+    private var routes: List<String> = emptyList()
+    private var route = 0
+
+    private fun load(p: ExoPlayer) {
+        coordinator.loading()
+        p.setMediaItem(PlayerHandoff.liveItem(MediaItem.fromUri(routes[route]), Store.antiFreeze(this), Store.antiLevel(this)))
+        p.prepare()
+        p.playWhenReady = true
+    }
+
+    private fun loadChannel(p: ExoPlayer, url: String) {
+        routes = LiveNet.routes(this, url)
+        route = 0
+        load(p)
+    }
+
+    private val recovery = object : LiveRecovery.Host {
+        override fun reconnect() { player?.let { load(it) } }
+        override fun nextRoute(): Boolean {
+            val p = player ?: return false
+            if (route + 1 >= routes.size) return false
+            LiveNet.failed(this@ChannelsActivity, routes[route])
+            route++
+            load(p)
+            return true
+        }
+        override fun nextVariant(): Boolean {
+            val p = player ?: return false
+            val x = previewItem ?: return false
+            val cur = ChannelBackup.current(x, x.url) ?: return false
             previewTried.add(cur.key)
-            val alt = ChannelBackup.next(x, previewTried) ?: return
+            val alt = ChannelBackup.next(x, previewTried) ?: return false
             ChannelBackup.fail(cur)
             x.url = alt.url
             Toast.makeText(this@ChannelsActivity, "Alternando para ${alt.label}", Toast.LENGTH_SHORT).show()
-            p.setMediaItem(MediaItem.fromUri(alt.url))
-            p.prepare()
-            p.playWhenReady = true
+            loadChannel(p, alt.url)
+            return true
+        }
+        override fun restart() {
+            val p = player ?: return
+            val x = previewItem ?: return
+            previewTried.clear()
+            ChannelBackup.pick(this@ChannelsActivity, x)
+            loadChannel(p, x.url)
+        }
+        override fun pause(waitMs: Long) {
+            player?.stop()
+            Toast.makeText(this@ChannelsActivity, "Sem sinal — nova tentativa em ${waitMs / 1000} s", Toast.LENGTH_SHORT).show()
+        }
+        override fun blocked() {
+            player?.stop()
+            Toast.makeText(this@ChannelsActivity, "Servidor recusou o acesso (limite de telas ou conta)", Toast.LENGTH_LONG).show()
+        }
+        override fun log(event: String, ms: Long) {
+            val x = previewItem ?: return
+            val u = routes.getOrNull(route) ?: return
+            if (event == "voltou" || event == "abriu") LiveNet.worked(this@ChannelsActivity, u)
+            LiveNet.log(this@ChannelsActivity, "previa", x.title, ChannelBackup.current(x, x.url)?.label ?: "", u,
+                player?.totalBufferedDuration ?: 0L, event, ms)
+        }
+    }
+    private val coordinator = LiveRecovery(recovery)
+
+    private val watch = object : Runnable {
+        override fun run() {
+            val p = player
+            if (p != null && previewKey.isNotEmpty()) coordinator.update(p.playbackState, p.playWhenReady, p.currentPosition, SystemClock.uptimeMillis())
+            Net.ui.postDelayed(this, 500)
         }
     }
 
@@ -768,10 +837,9 @@ class ChannelsActivity : Activity() {
         previewKey = x.key
         previewItem = x
         rememberLast(x)
-        p.setMediaItem(MediaItem.fromUri(x.url))
-        p.prepare()
+        coordinator.reset()
         p.volume = if (muted) 0f else 1f
-        p.playWhenReady = true
+        loadChannel(p, x.url)
         paintPlaying()
         updateTech()
         updateHint()
@@ -1030,6 +1098,11 @@ class ChannelsActivity : Activity() {
         val x = Session.catalog?.byKey?.get(key)
         previewKey = key
         previewItem = x
+        coordinator.reset()
+        // mantém a rota que a tela cheia estava usando
+        val playingUrl = p.currentMediaItem?.localConfiguration?.uri?.toString() ?: ""
+        routes = if (x != null) LiveNet.routes(this, x.url) else listOf(playingUrl)
+        route = routes.indexOf(playingUrl).coerceAtLeast(0)
         // zapeando na tela cheia o canal pode ter mudado: realinha a grade nele
         val idx = channels.indexOfFirst { it.key == key }
         if (idx >= 0) {
@@ -1047,11 +1120,11 @@ class ChannelsActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        Net.ui.removeCallbacks(watch)
+        Net.ui.postDelayed(watch, 500)
         if (player == null && adoptBack()) return
         if (player == null) {
-            val http = DefaultHttpDataSource.Factory().setUserAgent(UA).setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(10000).setReadTimeoutMs(15000)
-            val p = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(http)).build()
+            val p = PlayerHandoff.previewPlayer(this)
             p.volume = if (muted) 0f else 1f
             val l = previewListenerFor(p)
             p.addListener(l)
@@ -1102,6 +1175,7 @@ class ChannelsActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        Net.ui.removeCallbacks(watch)
         Cloud.flush(this)   // envia mudanças pendentes para a conta
         PlayerHandoff.clear()   // se a tela cheia não pegou o player, descarta
         if (previewKey.isNotEmpty()) autoKey = previewKey   // saiu do app: ao voltar, retoma o mesmo canal
