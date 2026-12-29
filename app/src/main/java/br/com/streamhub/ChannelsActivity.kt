@@ -1,6 +1,7 @@
 package br.com.streamhub
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.drawable.ClipDrawable
@@ -195,12 +196,7 @@ class ChannelsActivity : Activity() {
         gravity = Gravity.CENTER_VERTICAL
     }
 
-    private fun favList(): List<Item> {
-        val f = Store.favs(this)
-        return (Session.catalog?.live ?: emptyList()).filter { it.key in f }
-    }
-
-    private fun buildGroups(): List<Pair<String, List<Item>>> = Session.liveGroups() + Pair(FAV, favList())
+    private fun buildGroups(): List<Pair<String, List<Item>>> = Store.liveGroups(this)
 
     private fun catLabel(name: String): String = if (name == "Todos os canais") "Todos" else name
 
@@ -225,6 +221,7 @@ class ChannelsActivity : Activity() {
         super.onCreate(b)
         if (Session.liveGroups().isEmpty() || Session.info == null) { finish(); return }
         groups = buildGroups()
+        catIdx = groups.indexOfFirst { it.second.isNotEmpty() }.coerceAtLeast(0)
         val dm = resources.displayMetrics
         val H = dm.heightPixels
         val W = dm.widthPixels
@@ -253,6 +250,14 @@ class ChannelsActivity : Activity() {
         logo.adjustViewBounds = true
         logo.setPadding(dp(6f), 0, 0, dp(6f))
         left.addView(logo, LinearLayout.LayoutParams(Ui.WRAP, head))
+        listOf("📺 Agora na TV", "⚽ Jogos de Hoje", "🌟 Principais").forEachIndexed { i, nome ->
+            val aba = actionBtn(R.drawable.si_play, nome, false)
+            aba.icon.visibility = View.GONE
+            aba.label.setPadding(0, 0, 0, 0)
+            aba.root.setPadding(dp(6f), dp(7f), dp(6f), dp(7f))
+            aba.root.setOnClickListener { player?.stop(); previewKey = ""; previewItem = null; paintPlaying(); updateHint(); Telas.abrir(this, i) }
+            left.addView(aba.root, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { bottomMargin = dp(5f) })
+        }
         val catPanel = FrameLayout(this)
         catPanel.background = sh(0x14FFFFFF, 18f, 0x22FFFFFF, 1f)
         catRv = RecyclerView(this)
@@ -451,6 +456,7 @@ class ChannelsActivity : Activity() {
         watchBtn.root.setOnClickListener { (previewItem ?: channels.getOrNull(focusedIdx))?.let { openChannel(it) } }
         favBtn.root.setOnClickListener { toggleFav() }
         guideBtn.root.setOnClickListener { showGuide() }
+        guideBtn.root.setOnLongClickListener { askReserveEpg(); true }
         btns.addView(watchBtn.root)
         btns.addView(favBtn.root, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { leftMargin = dp(10f) })
         btns.addView(guideBtn.root, LinearLayout.LayoutParams(Ui.WRAP, Ui.WRAP).apply { leftMargin = dp(10f) })
@@ -471,7 +477,7 @@ class ChannelsActivity : Activity() {
 
         catAdapter = CatAdapter()
         catRv.adapter = catAdapter
-        selectCat(0)
+        selectCat(catIdx)
         restoreLast()
         focusChannels()
         Net.ui.postDelayed(tickRun, 30000)
@@ -585,7 +591,7 @@ class ChannelsActivity : Activity() {
         if (key.isNotEmpty() && live.any { it.key == key }) {
             var gi = groups.indexOfFirst { it.first == grp }
             if (gi >= 0 && groups[gi].second.none { it.key == key }) gi = -1
-            if (gi < 0) gi = 0
+            if (gi < 0) gi = groups.indexOfFirst { it.first == "Todos os canais" }.coerceAtLeast(0)
             if (gi != catIdx) selectCat(gi)
             val idx = channels.indexOfFirst { it.key == key }
             if (idx >= 0) { focusedIdx = idx; chRv.scrollToPosition(idx); updateDetails(); updateHint() }
@@ -597,7 +603,7 @@ class ChannelsActivity : Activity() {
 
     private fun applyChannels() {
         channels = if (query.length < 2) groups[catIdx].second
-        else (Session.catalog?.live ?: emptyList()).filter { it.title.contains(query, true) }.take(300)
+        else ChannelBackup.baseName(query).let { q -> (Session.catalog?.live ?: emptyList()).filter { it.canon.contains(q) }.take(300) }
         focusedIdx = 0
         chAdapter = ChAdapter()
         chRv.adapter = chAdapter
@@ -625,6 +631,72 @@ class ChannelsActivity : Activity() {
         vh.icon.setColorFilter(if (sel) BLUE_L else DIM)
     }
 
+    // ---------- ordem das categorias (segurar OK ou toque longo) ----------
+    private fun categoryMenu(name: String) {
+        Ui.glassMenu(this, catLabel(name), "Mover categoria", listOf<Pair<String, () -> Unit>>(
+            Pair("▲ Mover para cima", { moveCategory(name, -1) }),
+            Pair("▼ Mover para baixo", { moveCategory(name, 1) }),
+            Pair("Restaurar ordem original", { Store.resetCategoryOrder(this); reloadCategories(name) })
+        ))
+    }
+
+    private fun moveCategory(name: String, delta: Int) {
+        Store.moveCategory(this, name, delta)
+        reloadCategories(name)
+        Net.ui.postDelayed({ if (!isFinishing) categoryMenu(name) }, 150)   // reabre para mover várias posições
+    }
+
+    private fun reloadCategories(focus: String) {
+        val selected = groups.getOrNull(catIdx)?.first
+        groups = buildGroups()
+        catIdx = groups.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+        catAdapter?.notifyDataSetChanged()
+        val i = groups.indexOfFirst { it.first == focus }
+        if (i >= 0) {
+            catRv.scrollToPosition(i)
+            catRv.post { catRv.findViewHolderForAdapterPosition(i)?.itemView?.requestFocus() }
+        }
+    }
+
+    // ---------- failover da prévia (1 stream por vez) ----------
+    private val previewTried = HashSet<String>()
+
+    private fun previewListenerFor(p: ExoPlayer) = object : Player.Listener {
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (player === p) { updateTech(); updateDetails() }
+        }
+
+        override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+            if (player !== p) return
+            val x = previewItem ?: return
+            val cur = ChannelBackup.current(x, x.url) ?: return
+            previewTried.add(cur.key)
+            val alt = ChannelBackup.next(x, previewTried) ?: return
+            ChannelBackup.fail(cur)
+            x.url = alt.url
+            Toast.makeText(this@ChannelsActivity, "Alternando para ${alt.label}", Toast.LENGTH_SHORT).show()
+            p.setMediaItem(MediaItem.fromUri(alt.url))
+            p.prepare()
+            p.playWhenReady = true
+        }
+    }
+
+    // ---------- XMLTV reserva ----------
+    private fun askReserveEpg() {
+        val box = Ui.edit(this, "http://…/epg.xml(.gz)")
+        box.setText(EpgCache.reserveUrl(this))
+        AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("Guia reserva (XMLTV)")
+            .setView(box)
+            .setPositiveButton("Salvar") { _, _ ->
+                EpgCache.setReserveUrl(this, box.text.toString())
+                nowMap.clear()
+                chAdapter?.notifyDataSetChanged()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
     // ---------- prévia ----------
     /** Mover o foco (D-pad) só guarda a seleção e atualiza os detalhes: nada é carregado até o usuário apertar OK. */
     private fun channelFocused(i: Int) {
@@ -640,6 +712,8 @@ class ChannelsActivity : Activity() {
 
     private fun startPreview(x: Item) {
         val p = player ?: return
+        ChannelBackup.pick(this, x)
+        previewTried.clear()
         previewKey = x.key
         previewItem = x
         rememberLast(x)
@@ -664,7 +738,6 @@ class ChannelsActivity : Activity() {
      * (o canal continua de onde está, sem recarregar). Se não, libera a prévia e abre normalmente.
      */
     private fun openChannel(x: Item) {
-        resumeKey = x.key
         rememberLast(x)
         val p = player
         if (p != null && previewKey == x.key && p.playerError == null && p.playbackState != Player.STATE_IDLE) {
@@ -676,6 +749,7 @@ class ChannelsActivity : Activity() {
             PlayerHandoff.offer(p, x.url)
         } else {
             releasePlayer()
+            ChannelBackup.pick(this, x)
         }
         PlayerActivity.start(this, x.key, x.title, x.poster, x.url, K_LIVE, groups[catIdx].first, true)
     }
@@ -731,7 +805,7 @@ class ChannelsActivity : Activity() {
 
     /** Selos de qualidade: tirados do nome do canal e, se o canal está na prévia, do vídeo real. */
     private fun qualityChips(x: Item): List<String> {
-        val t = x.title.uppercase(Locale.ROOT)
+        val t = (ChannelBackup.current(x, x.url)?.name ?: x.title).uppercase(Locale.ROOT)
         val out = LinkedHashSet<String>()
         if (t.contains("4K") || t.contains("UHD")) out.add("4K UHD")
         else if (t.contains("FHD")) out.add("FULL HD")
@@ -748,7 +822,9 @@ class ChannelsActivity : Activity() {
             }
         }
         if (out.isEmpty()) out.add("AO VIVO")
-        return out.take(4)
+        val chips = out.take(4)
+        val more = if (x.variants.size > 1) chips + "${x.variants.size} FONTES" else chips
+        return if (x.archiveDays > 0) more + "⟲ REPLAY ${x.archiveDays}D" else more
     }
 
     private fun paintFav(on: Boolean) {
@@ -811,7 +887,7 @@ class ChannelsActivity : Activity() {
     private fun toggleFav() {
         val x = channels.getOrNull(focusedIdx) ?: return
         val on = Store.toggleFav(this, x.key)
-        groups = groups.dropLast(1) + Pair(FAV, favList())
+        groups = buildGroups()
         paintFav(on)
         Toast.makeText(this, if (on) "Adicionado aos favoritos" else "Removido dos favoritos", Toast.LENGTH_SHORT).show()
         // dentro de "Favoritos", remover o canal tira ele da lista
@@ -821,13 +897,20 @@ class ChannelsActivity : Activity() {
     private fun showGuide() {
         val x = channels.getOrNull(focusedIdx) ?: return
         val inf = Session.info ?: return
-        if (inf.type != "xtream") {
+        if (inf.type != "xtream" && EpgCache.reserveUrl(this).isEmpty()) {
             Toast.makeText(this, "Guia de programação indisponível para esta lista", Toast.LENGTH_SHORT).show()
             return
         }
         Toast.makeText(this, "Carregando guia…", Toast.LENGTH_SHORT).show()
         Net.extra.execute {
-            val list = try { Loader.epgList(inf, x, 10) } catch (ex: Exception) { emptyList() }
+            if (x.archiveDays > 0 && inf.type == "xtream") {
+                val past = try { Loader.archiveList(inf, x) } catch (ex: Exception) { emptyList() }
+                if (past.isNotEmpty()) {
+                    Net.ui.post { if (!isFinishing && !isDestroyed) showReplayGuide(x, past) }
+                    return@execute
+                }
+            }
+            val list = EpgCache.fetch(this, inf, x, 10) ?: emptyList()
             Net.ui.post {
                 if (isFinishing) return@post
                 val shown = list.filter { it.title.isNotEmpty() }
@@ -847,16 +930,47 @@ class ChannelsActivity : Activity() {
         }
     }
 
+    // ---------- replay (catch-up) ----------
+    /** Lista rolável: ⟲ abre a gravação; o programa no ar abre o ao vivo. */
+    private fun showReplayGuide(x: Item, list: List<Replay>) {
+        val day = SimpleDateFormat("EEE dd/MM  HH:mm", Locale.getDefault())
+        val now = System.currentTimeMillis() / 1000
+        val labels = list.map { r ->
+            val mark = if (r.end <= now) "⟲  " else if (r.start <= now) "●  " else "     "
+            mark + day.format(Date(r.start * 1000)) + "   " + r.title
+        }.toTypedArray()
+        val d = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle(x.title + " — Guia e replay")
+            .setItems(labels) { _, i ->
+                val r = list[i]
+                val t = System.currentTimeMillis() / 1000
+                when {
+                    r.end <= t && r.saved -> playReplay(x, r)
+                    r.start <= t && r.end > t -> openChannel(x)
+                    else -> Toast.makeText(this, "Este programa ainda não está disponível", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Fechar", null)
+            .show()
+        val cur = list.indexOfFirst { it.end > now }
+        d.listView.setSelection(if (cur < 0) list.size - 1 else maxOf(0, cur - 1))
+    }
+
+    /** Fecha a prévia ANTES de abrir a gravação (nunca há dois streams); ao voltar, o ao vivo é retomado. */
+    private fun playReplay(x: Item, r: Replay) {
+        val inf = Session.info ?: return
+        rememberLast(x)
+        releasePlayer()
+        PlayerActivity.start(this, x.key + "|replay|" + r.start, x.title + " – " + r.title, x.poster,
+            Loader.timeshiftUrl(inf, x, r), K_MOVIE, groups[catIdx].first, replay = true)
+    }
+
     // ---------- ciclo de vida ----------
     /** Player devolvido pela tela cheia (VOLTAR): a prévia segue tocando o mesmo canal, sem recarregar. */
     private fun adoptBack(): Boolean {
         val b = PlayerHandoff.takeBack() ?: return false
         val (p, key, _) = b
-        val l = object : Player.Listener {
-            override fun onVideoSizeChanged(videoSize: VideoSize) {
-                if (player === p) { updateTech(); updateDetails() }
-            }
-        }
+        val l = previewListenerFor(p)
         p.addListener(l)
         previewListener = l
         p.volume = if (muted) 0f else 1f
@@ -888,11 +1002,7 @@ class ChannelsActivity : Activity() {
                 .setConnectTimeoutMs(10000).setReadTimeoutMs(15000)
             val p = ExoPlayer.Builder(this).setMediaSourceFactory(DefaultMediaSourceFactory(http)).build()
             p.volume = if (muted) 0f else 1f
-            val l = object : Player.Listener {
-                override fun onVideoSizeChanged(videoSize: VideoSize) {
-                    if (player === p) { updateTech(); updateDetails() }
-                }
-            }
+            val l = previewListenerFor(p)
             p.addListener(l)
             previewListener = l
             previewView.player = p
@@ -996,6 +1106,7 @@ class ChannelsActivity : Activity() {
             h.icon.setImageResource(catIcon(nm))
             paintCat(h, i == catIdx)
             h.root.setOnClickListener { selectCat(i); focusChannels() }
+            h.root.setOnLongClickListener { if (groups[i].first != FAV) categoryMenu(groups[i].first); true }
         }
     }
 
@@ -1112,6 +1223,7 @@ class ChannelsActivity : Activity() {
 
     /** Preenche programa, barra, % e horário do cartão; busca o guia quando ainda não tem. */
     private fun applyNow(h: ChVH, x: Item) {
+        if (System.currentTimeMillis() - (nowAt[x.key] ?: 0L) > 30 * 60_000L && nowMap.containsKey(x.key)) requestEpg(x, h)
         val e = nowMap[x.key]
         if (e == null) {
             fill(h, x, null)
@@ -1147,23 +1259,35 @@ class ChannelsActivity : Activity() {
         }
     }
 
-    /** Busca o guia do canal ([h] = cartão que pediu; some o pedido se o cartão já foi reciclado e o canal não é o selecionado). */
+    private val nowAt = ConcurrentHashMap<String, Long>()
+
+    /** Mostra o cache na hora e atualiza em segundo plano; só para cartões visíveis/canal em foco. */
     private fun requestEpg(x: Item, h: ChVH?) {
         val inf = Session.info ?: return
-        if (inf.type != "xtream") {
+        if (inf.type != "xtream" && EpgCache.reserveUrl(this).isEmpty()) {
             nowMap[x.key] = emptyList()
             return
         }
         if (!pending.add(x.key)) return
-        Net.extra.execute {
-            if (h != null && h.key != x.key && channels.getOrNull(focusedIdx)?.key != x.key) {
+        val app = applicationContext
+        EpgCache.exec.execute {
+            try {
+                if (h != null && h.key != x.key && channels.getOrNull(focusedIdx)?.key != x.key) return@execute
+                val old = EpgCache.cached(app, inf, x, 4)
+                if (old != null) {
+                    nowMap[x.key] = old
+                    Net.ui.post { if (!isFinishing) onEpg(x.key) }
+                }
+                if (old == null || EpgCache.isStale(app, inf, x)) {
+                    val fresh = EpgCache.fetch(app, inf, x, 4)
+                    nowMap[x.key] = fresh ?: old ?: emptyList()
+                    // sem dados: tenta de novo em ~1 min (servidor lento ou XMLTV ainda baixando)
+                    nowAt[x.key] = System.currentTimeMillis() - (if (fresh.isNullOrEmpty()) 29 * 60_000L else 0L)
+                    Net.ui.post { if (!isFinishing) onEpg(x.key) }
+                } else nowAt[x.key] = System.currentTimeMillis()
+            } finally {
                 pending.remove(x.key)
-                return@execute
             }
-            val list = try { Loader.epgList(inf, x, 4) } catch (ex: Exception) { emptyList() }
-            nowMap[x.key] = list
-            pending.remove(x.key)
-            Net.ui.post { if (!isFinishing) onEpg(x.key) }
         }
     }
 
@@ -1183,6 +1307,6 @@ class ChannelsActivity : Activity() {
     }
 
     private companion object {
-        const val FAV = "Favoritos"
+        const val FAV = Store.FAV
     }
 }

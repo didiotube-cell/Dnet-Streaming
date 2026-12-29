@@ -8,17 +8,30 @@ object Store {
     private fun p(c: Context) = c.getSharedPreferences("streamhub", Context.MODE_PRIVATE)
 
     // ---------- listas ----------
+    // o JSON só é lido de novo quando o texto salvo mudou; quem chama recebe cópias (pode alterar à vontade)
+    private var listsRaw: String? = null
+    private var listsParsed: List<ListInfo> = emptyList()
+
+    private fun copyOf(x: ListInfo) = ListInfo(x.id, x.name, x.type, x.server, x.user, x.pass, x.url, x.avatar, x.photo, x.pin)
+
     fun lists(c: Context): MutableList<ListInfo> {
-        val out = ArrayList<ListInfo>()
-        try {
-            val a = JSONArray(p(c).getString("lists", "[]"))
-            for (i in 0 until a.length()) {
-                val o = a.getJSONObject(i)
-                out.add(ListInfo(o.getString("id"), o.getString("name"), o.getString("type"),
-                    o.optString("server"), o.optString("user"), o.optString("pass"), o.optString("url"), o.optInt("avatar"), o.optString("photo"), o.optString("pin")))
+        val raw = p(c).getString("lists", "[]") ?: "[]"
+        synchronized(this) {
+            if (raw != listsRaw) {
+                val out = ArrayList<ListInfo>()
+                try {
+                    val a = JSONArray(raw)
+                    for (i in 0 until a.length()) {
+                        val o = a.getJSONObject(i)
+                        out.add(ListInfo(o.getString("id"), o.getString("name"), o.getString("type"),
+                            o.optString("server"), o.optString("user"), o.optString("pass"), o.optString("url"), o.optInt("avatar"), o.optString("photo"), o.optString("pin")))
+                    }
+                } catch (e: Exception) { }
+                listsParsed = out
+                listsRaw = raw
             }
-        } catch (e: Exception) { }
-        return out
+            return ArrayList(listsParsed.map { copyOf(it) })
+        }
     }
 
     fun saveLists(c: Context, l: List<ListInfo>) {
@@ -40,7 +53,71 @@ object Store {
 
     fun setLastLive(c: Context, profile: String, key: String, group: String) {
         if (profile.isEmpty() || key.isEmpty()) return
-        p(c).edit().putString("last_live_$profile", key).putString("last_live_grp_$profile", group).apply()
+        if (lastLive(c, profile) == Pair(key, group)) return
+        p(c).edit().putString("last_live_$profile", key).putString("last_live_grp_$profile", group)
+            .putLong("lastat_$profile", System.currentTimeMillis()).apply()
+        Cloud.changed(c, light = true)
+    }
+
+    // ---------- qualidade escolhida ----------
+    private fun qualities(c: Context): JSONObject =
+        try { JSONObject(p(c).getString("quality", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
+
+    fun channelQuality(c: Context, key: String): String = qualities(c).optString(key)
+    fun globalQuality(c: Context): String = p(c).getString("quality_global", "") ?: ""
+
+    /** label vazio = voltar ao automático. */
+    fun setQuality(c: Context, key: String, label: String) {
+        val o = qualities(c)
+        if (label.isEmpty()) o.remove(key) else o.put(key, label)
+        p(c).edit().putString("quality", o.toString()).putString("quality_global", label).apply()
+        Cloud.changed(c, light = true)
+    }
+
+    // ---------- categorias ao vivo: Favoritos fixo no topo + ordem do usuário ----------
+    const val FAV = "Favoritos"
+
+    private fun catOrder(c: Context): List<String> = try {
+        val a = JSONArray(p(c).getString("cat_order", "[]"))
+        List(a.length()) { a.getString(it) }
+    } catch (e: Exception) { emptyList() }
+
+    fun liveGroups(c: Context): List<Pair<String, List<Item>>> {
+        val f = favs(c)
+        val pos = HashMap<String, Int>()
+        catOrder(c).forEachIndexed { i, n -> pos[n] = i }
+        // ordenação estável: categorias novas ficam no fim, na ordem da lista
+        val rest = Session.liveGroups().filter { it.first != FAV }.sortedBy { pos[it.first] ?: Int.MAX_VALUE }
+        val fav = (Session.catalog?.live ?: emptyList()).filter { it.key in f }
+        return listOf(Pair(FAV, fav)) + rest
+    }
+
+    fun moveCategory(c: Context, name: String, delta: Int) {
+        val names = liveGroups(c).drop(1).map { it.first }.toMutableList()
+        val i = names.indexOf(name)
+        val j = i + delta
+        if (i < 0 || j !in names.indices) return
+        java.util.Collections.swap(names, i, j)
+        // categorias salvas que hoje não vieram na lista não se perdem
+        val a = JSONArray()
+        for (n in names + catOrder(c).filter { it !in names }) a.put(n)
+        p(c).edit().putString("cat_order", a.toString()).apply()
+        Cloud.changed(c)
+    }
+
+    fun resetCategoryOrder(c: Context) { p(c).edit().remove("cat_order").apply(); Cloud.changed(c) }
+
+    /** Favoritos e último canal salvos com a chave antiga (por variante) passam para a chave canônica. */
+    fun migrateLive(c: Context, listId: String, moved: Map<String, String>) {
+        val old = favs(c)
+        val new = old.mapTo(HashSet()) { moved[it] ?: it }
+        val last = p(c).getString("last_live_$listId", "") ?: ""
+        val to = moved[last]
+        if (new == old && to == null) return
+        val e = p(c).edit().putStringSet("favs", new)
+        if (to != null) e.putString("last_live_$listId", to)
+        e.apply()
+        Net.ui.post { Cloud.changed(c) }   // chamado durante a montagem da lista, fora da thread principal
     }
 
     // ---------- favoritos ----------
@@ -60,9 +137,24 @@ object Store {
     private fun histObj(c: Context): JSONObject =
         try { JSONObject(p(c).getString("hist", "{}") ?: "{}") } catch (e: Exception) { JSONObject() }
 
+    // leitura (somente leitura!) com cache: o histórico inteiro não é interpretado de novo a cada consulta (foco no perfil, abrir o player)
+    private var histRaw: String? = null
+    private var histRead: JSONObject = JSONObject()
+
+    private fun histView(c: Context): JSONObject {
+        val raw = p(c).getString("hist", "{}") ?: "{}"
+        synchronized(this) {
+            if (raw != histRaw) {
+                histRead = try { JSONObject(raw) } catch (e: Exception) { JSONObject() }
+                histRaw = raw
+            }
+            return histRead
+        }
+    }
+
     fun history(c: Context): List<Hist> {
         val out = ArrayList<Hist>()
-        val o = histObj(c)
+        val o = histView(c)
         val ks = o.keys()
         while (ks.hasNext()) {
             val k = ks.next()
@@ -74,9 +166,9 @@ object Store {
         return out
     }
 
-    fun getPos(c: Context, key: String): Long = histObj(c).optJSONObject(key)?.optLong("pos") ?: 0L
+    fun getPos(c: Context, key: String): Long = histView(c).optJSONObject(key)?.optLong("pos") ?: 0L
 
-    fun getDur(c: Context, key: String): Long = histObj(c).optJSONObject(key)?.optLong("d") ?: 0L
+    fun getDur(c: Context, key: String): Long = histView(c).optJSONObject(key)?.optLong("d") ?: 0L
 
     // ---------- aviso "Atualizar lista" (a cada 24 horas) ----------
     private const val HINT_EVERY_MS = 24L * 60 * 60 * 1000
@@ -243,6 +335,18 @@ object Store {
             }
         }
         o.put("sleep", sl)
+        val ll = JSONObject()
+        for ((k, v) in p(c).all) {
+            if (k.startsWith("last_live_") && !k.startsWith("last_live_grp_") && v is String) {
+                val id = k.removePrefix("last_live_")
+                ll.put(id, JSONObject().put("k", v).put("g", p(c).getString("last_live_grp_$id", "") ?: "")
+                    .put("t", p(c).getLong("lastat_$id", 0L)))
+            }
+        }
+        o.put("last_live", ll)
+        o.put("quality", qualities(c))
+        o.put("quality_global", globalQuality(c))
+        o.put("cat_order", JSONArray(catOrder(c)))
         o.put("parental", parentalOn(c))
         o.put("pin", pin(c))
         return o
@@ -253,7 +357,9 @@ object Store {
         val e = p(c).edit()
         for (k in p(c).all.keys) {
             if (k == "lists" || k == "active" || k == "favs" || k == "hist" || k == "ratings" || k == "watched" ||
-                k.startsWith("series_done_") || k.startsWith("sleep_on_") || k.startsWith("sleep_min_")) e.remove(k)
+                k == "quality" || k == "quality_global" || k == "cat_order" ||
+                k.startsWith("series_done_") || k.startsWith("sleep_on_") || k.startsWith("sleep_min_") ||
+                k.startsWith("last_live_") || k.startsWith("lastat_")) e.remove(k)
         }
         e.remove("parental").remove("pin")
         e.apply()
@@ -283,6 +389,19 @@ object Store {
                 e.putBoolean("sleep_on_$k", x.optBoolean("on")).putInt("sleep_min_$k", x.optInt("min", 60))
             }
         }
+        o.optJSONObject("last_live")?.let { ll ->
+            val ks = ll.keys()
+            while (ks.hasNext()) {
+                val id = ks.next()
+                val x = ll.optJSONObject(id) ?: continue
+                // só troca se o que veio for mais novo que o deste aparelho
+                if (x.optString("k").isNotEmpty() && (!p(c).contains("last_live_$id") || x.optLong("t") > p(c).getLong("lastat_$id", 0L)))
+                    e.putString("last_live_$id", x.optString("k")).putString("last_live_grp_$id", x.optString("g")).putLong("lastat_$id", x.optLong("t"))
+            }
+        }
+        o.optJSONObject("quality")?.let { e.putString("quality", it.toString()) }
+        if (o.has("quality_global")) e.putString("quality_global", o.optString("quality_global"))
+        o.optJSONArray("cat_order")?.let { e.putString("cat_order", it.toString()) }
         if (o.has("parental")) e.putBoolean("parental", o.optBoolean("parental"))
         if (o.has("pin")) e.putString("pin", o.optString("pin"))
         val act = o.optString("active")

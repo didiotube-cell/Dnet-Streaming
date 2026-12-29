@@ -8,11 +8,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "br.com.streamhub.canais"
+        applicationId = "br.com.streamhub"
         minSdk = 23
         targetSdk = 34
-        versionCode = 81
-        versionName = "8.8"
+        versionCode = 95
+        versionName = "10.2"
     }
 
     // chave fixa: cada APK novo instala por cima do anterior
@@ -65,5 +65,8 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:1.3.1")
     implementation("androidx.media3:media3-ui:1.3.1")
     implementation("io.coil-kt:coil:2.6.0")
+    implementation("io.coil-kt:coil-svg:2.6.0")   // escudos em SVG
+    // necessário para o CrossfadeDrawable do Coil (Animatable2Compat)
+    implementation("androidx.vectordrawable:vectordrawable-animated:1.1.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }

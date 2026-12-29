@@ -29,6 +29,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -214,11 +215,13 @@ class PlayerActivity : Activity() {
     companion object {
         private const val SMART_MAX = 3                 // trocas automáticas por episódio
         private const val SMART_COOLDOWN_MS = 18_000L   // tempo mínimo entre duas trocas
+        private const val LIVE_STALL_MS = 5_000L        // canal ao vivo preso carregando por mais que isso = reconecta
+        private const val LIVE_RETRIES = 3              // reconexões por link antes de ir para o link reserva
 
-        fun start(c: Context, key: String, title: String, poster: String, url: String, kind: Int, grp: String = "", fromCh: Boolean = false) {
+        fun start(c: Context, key: String, title: String, poster: String, url: String, kind: Int, grp: String = "", fromCh: Boolean = false, replay: Boolean = false) {
             c.startActivity(Intent(c, PlayerActivity::class.java)
                 .putExtra("key", key).putExtra("title", title).putExtra("poster", poster)
-                .putExtra("url", url).putExtra("kind", kind).putExtra("grp", grp).putExtra("fromCh", fromCh))
+                .putExtra("url", url).putExtra("kind", kind).putExtra("grp", grp).putExtra("fromCh", fromCh).putExtra("replay", replay))
         }
     }
 
@@ -300,6 +303,7 @@ class PlayerActivity : Activity() {
     private var url = ""
     private var grp = ""
     private var kind = K_MOVIE
+    private var replay = false   // gravação (catch-up): avança/volta como filme, mas não entra no histórico
     private val cands = ArrayList<MediaItem>()
     private var idx = 0
     private var aspect = 0
@@ -330,7 +334,7 @@ class PlayerActivity : Activity() {
     private var fillRun: Runnable = Runnable { }
 
     // ---------- canal ao vivo: reconexão silenciosa e link reserva ----------
-    private val triedUrls = HashSet<String>()   // rotas já usadas desde a última vez que o canal ficou estável
+    private var liveTries = 0                   // reconexões já feitas no link atual
     private var readySince = 0L                 // desde quando o canal está tocando sem parar
     private val triedKeys = HashSet<String>()   // fontes do mesmo canal já usadas
     private var sigBackup = false               // o aviso na tela é o de "sinal reserva"
@@ -341,6 +345,12 @@ class PlayerActivity : Activity() {
     private var slowRun: Runnable? = null       // nova rodada de tentativas depois que tudo falhou
     private lateinit var sigTv: TextView        // aviso discreto no canto (não é pop-up de erro)
     private val hideSig = Runnable { if (this::sigTv.isInitialized) sigTv.visibility = View.GONE }
+
+    private var rounds = 0                      // rodadas completas sem sinal (limita as tentativas)
+    private var gaveUp = false
+    private var timeshift = false               // usuário voltou no ao vivo
+    private var triedHls = false
+    private lateinit var liveBtn: TextView      // "IR AO VIVO −Xs"
 
     // ---------- troca inteligente quando o 1080p trava repetidamente ----------
     private var smartCount = 0                  // trocas automáticas já feitas neste episódio
@@ -366,14 +376,18 @@ class PlayerActivity : Activity() {
                 if (kind == K_LIVE && p.playbackState == Player.STATE_BUFFERING) {
                     val now = SystemClock.uptimeMillis()
                     if (bufSince == 0L) bufSince = now
-                    else if (now - bufSince > RouteQueue.BUFFER_LIMIT_MS && p.playWhenReady) { bufSince = 0L; liveRecover(p) }
+                    else if (now - bufSince > LIVE_STALL_MS && p.playWhenReady && now - lastSeekAt > LIVE_STALL_MS) {
+                        bufSince = 0L
+                        if (!switchToBackup(p)) liveRecover(p)
+                    }
                 } else bufSince = 0L
                 // tocando sem parar há 10 s: o canal está estável, zera a contagem de reconexões
                 if (kind == K_LIVE && p.playbackState == Player.STATE_READY && p.playWhenReady) {
                     val now = SystemClock.uptimeMillis()
-                    if (readySince == 0L) readySince = now else if (now - readySince > RouteQueue.STABLE_MS) { triedUrls.clear(); triedKeys.clear() }
+                    if (readySince == 0L) readySince = now else if (now - readySince > 10_000L) { liveTries = 0; rounds = 0 }
                 } else readySince = 0L
-                if (kind == K_LIVE) liveStallCheck(p)
+                if (kind == K_LIVE && !gaveUp) liveStallCheck(p)
+                if (kind == K_LIVE) updateLiveButton(p)
             }
             ui.postDelayed(this, 500)
         }
@@ -426,6 +440,7 @@ class PlayerActivity : Activity() {
         sleepOn = pid.isNotEmpty() && Store.sleepOn(this, pid)
         sleepLimitMs = Store.sleepMin(this, pid) * 60_000L
         kind = intent.getIntExtra("kind", K_MOVIE)
+        replay = intent.getBooleanExtra("replay", false)
         level = Store.antiLevel(this)
         buildCands()
 
@@ -435,6 +450,8 @@ class PlayerActivity : Activity() {
         view.useController = false
         view.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
         root.addView(view, FrameLayout.LayoutParams(Ui.MATCH, Ui.MATCH))
+        // o player abre e começa a carregar o vídeo AGORA, em paralelo com a montagem do resto da tela (controles, painéis, listas)
+        initPlayer()
 
         // tela de controle no estilo "Você está assistindo": título, sinopse, barra vermelha e botões
         controls = FrameLayout(this)
@@ -690,9 +707,15 @@ class PlayerActivity : Activity() {
         liveTech.setPadding(Ui.dp(this, 14f), Ui.dp(this, 5f), Ui.dp(this, 14f), Ui.dp(this, 5f))
         liveTech.background = ProfileUi.shape(this, 0x2AFFFFFF, 14f)
         liveFoot.addView(liveTech)
-        val liveHint = Ui.text(this, "▲ ▼ trocar canal      OK lista de canais      VOLTAR fecha", 12f, false, 0xFFA9ADB8.toInt())
+        val liveHint = Ui.text(this, "▲▼ canal   OK lista   ◀ voltar   ▶ qualidade", 12f, false, 0xFFA9ADB8.toInt())
         liveHint.gravity = Gravity.END
         liveFoot.addView(liveHint, LinearLayout.LayoutParams(0, Ui.WRAP, 1f))
+        // botões para toque (no controle remoto as setas já fazem isso, por isso sem foco)
+        for (b in listOf(
+            playerBtn(R.drawable.pl_back, "30s") { liveSeek(-30_000L) },
+            playerBtn(R.drawable.pl_back, "10s") { liveSeek(-10_000L) },
+            playerBtn(R.drawable.si_settings, "Qualidade") { showMenu("Qualidade", videoMenu()) }
+        )) { b.isFocusable = false; liveFoot.addView(b) }
         liveBar.addView(liveFoot, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { topMargin = Ui.dp(this@PlayerActivity, 14f) })
         liveBar.visibility = View.GONE
         root.addView(liveBar, FrameLayout.LayoutParams(Ui.MATCH, Ui.WRAP, Gravity.BOTTOM).apply {
@@ -795,6 +818,15 @@ class PlayerActivity : Activity() {
         root.addView(sigTv, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.TOP or Gravity.END).apply {
             setMargins(0, Ui.dp(this@PlayerActivity, 28f), Ui.dp(this@PlayerActivity, 36f), 0)
         })
+        liveBtn = Ui.text(this, "● IR AO VIVO", 15f, true, Color.WHITE)
+        liveBtn.background = Ui.rect(this, 0xDDE50914.toInt(), 10f, Color.WHITE)
+        liveBtn.setPadding(Ui.dp(this, 16f), Ui.dp(this, 9f), Ui.dp(this, 16f), Ui.dp(this, 9f))
+        liveBtn.visibility = View.GONE
+        liveBtn.setOnClickListener { goLive() }
+        root.addView(liveBtn, FrameLayout.LayoutParams(Ui.WRAP, Ui.WRAP, Gravity.TOP or Gravity.END).apply {
+            setMargins(0, Ui.dp(this@PlayerActivity, 76f), Ui.dp(this@PlayerActivity, 36f), 0)
+        })
+        if (kind == K_LIVE) view.setOnClickListener { showBanner() }
         setContentView(root)
     }
 
@@ -807,13 +839,14 @@ class PlayerActivity : Activity() {
         triedIdx.clear()
         vidW = 0
         vidH = 0
-        if (kind == K_LIVE) {
-            for (u in RouteQueue.routes(url)) {
-                val item = MediaItem.Builder().setUri(u)
-                if (RouteQueue.isHls(u)) item.setMimeType(MimeTypes.APPLICATION_M3U8)
-                cands.add(item.build())
-            }
+        if (url.contains("/live/") && url.endsWith(".m3u8")) {
+            // .ts começa a tocar bem mais rápido que .m3u8
+            cands.add(MediaItem.fromUri(url.removeSuffix(".m3u8") + ".ts"))
+            cands.add(MediaItem.fromUri(url))
         } else cands.add(MediaItem.fromUri(url))
+        // replay: se o HLS falhar, tenta o mesmo trecho em .ts (nem todo servidor oferece os dois)
+        if (replay && url.endsWith(".m3u8")) cands.add(MediaItem.fromUri(url.removeSuffix(".m3u8") + ".ts"))
+        if (kind == K_LIVE) cands.add(MediaItem.Builder().setUri(url).setMimeType(MimeTypes.APPLICATION_M3U8).build())
     }
 
     override fun onStart() {
@@ -824,12 +857,13 @@ class PlayerActivity : Activity() {
     override fun onResume() {
         super.onResume()
         // licença vencida/bloqueada com o vídeo rodando: para o vídeo na hora e volta para a tela de bloqueio
-        LicenseGuard.start(this) { release(); LicenseGuard.kick(this) }
+        // sem conferência imediata (a rede fica livre para o vídeo); a conferência periódica de 60 s continua valendo
+        LicenseGuard.start(this, false) { release(); LicenseGuard.kick(this) }
         // painel do gestor: avisa o que está sendo assistido
         Presence.start(this) {
             val nome = if (kind == K_SERIES && Session.queueTitle.isNotEmpty() && !title.contains(Session.queueTitle))
                 Session.queueTitle + " – " + title else title
-            Pair(nome, kind)
+            Pair(nome, if (replay) K_LIVE else kind)
         }
     }
 
@@ -837,23 +871,6 @@ class PlayerActivity : Activity() {
         super.onPause()
         LicenseGuard.stop(this)
         Presence.stop()
-        // VOLTAR de um canal que veio da aba Canais: devolve o MESMO player para a prévia (continua tocando, sem recarregar)
-        val p = player
-        if (isFinishing && kind == K_LIVE && intent.getBooleanExtra("fromCh", false) && p != null &&
-            p.playerError == null && p.playbackState != Player.STATE_IDLE && LicenseGuard.blocked == null) {
-            ui.removeCallbacks(ticker)
-            ui.removeCallbacks(pauseInfoRun)
-            ui.removeCallbacks(sleepRun)
-            ui.removeCallbacks(fillRun)
-            ui.removeCallbacks(hideNotice)
-            smartRun?.let { ui.removeCallbacks(it) }
-            smartRun = null
-            retryRun?.let { ui.removeCallbacks(it) }
-            retryRun = null
-            view.player = null
-            player = null
-            PlayerHandoff.giveBack(p, key, url)
-        }
     }
 
     override fun onStop() {
@@ -877,11 +894,7 @@ class PlayerActivity : Activity() {
     private fun initPlayer() {
         if (player != null) return
         val af = Store.antiFreeze(this)
-        val http = DefaultHttpDataSource.Factory()
-            .setUserAgent(UA)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(25000)
+        val http = PlayerHandoff.httpFactory()
         // seletor de faixas: com o anti-travas, limita a resolução (só age em vídeos que têm várias qualidades)
         val ts = DefaultTrackSelector(this)
         val tsb = ts.buildUponParameters().setViewportSizeToPhysicalDisplaySize(this, true)
@@ -908,7 +921,9 @@ class PlayerActivity : Activity() {
         }
         // vindo da prévia da aba Canais: adota o player que já está tocando (sem recarregar o canal)
         val adopted: ExoPlayer? = if (kind == K_LIVE && (!af || (level == 0 && smartStage == 0))) PlayerHandoff.take(url) else null
-        val p = adopted ?: ExoPlayer.Builder(this)
+        // player vazio já montado pela tela de detalhes (só no modo normal, mesma configuração)
+        val warm: ExoPlayer? = if (adopted == null && !af && smartStage == 0) PlayerHandoff.takeWarm(kind) else null
+        val p = adopted ?: warm ?: ExoPlayer.Builder(this)
             .setRenderersFactory(rf)
             .setTrackSelector(ts)
             .setLoadControl(loadControl(af))
@@ -923,13 +938,14 @@ class PlayerActivity : Activity() {
         })
         p.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                if (kind == K_LIVE) {
-                    if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                        p.seekToDefaultPosition()   // só ficou para trás do ao vivo: não é falha da rota
-                        p.prepare()
-                    } else liveRecover(p)
+                if (kind == K_LIVE && error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                    timeshift = false
+                    p.seekToDefaultPosition()
+                    p.prepare()
                     return
                 }
+                // codec/decodificador: outro formato do mesmo link não resolve, vai direto para outra variante
+                if (kind == K_LIVE && error.errorCode in 4001..4999 && switchToBackup(p)) return
                 val net = error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
                     error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
@@ -957,11 +973,25 @@ class PlayerActivity : Activity() {
                     idx++
                     prevState = Player.STATE_IDLE
                     startCand(p, at)
+                } else if (kind == K_LIVE && switchToBackup(p)) {
+                    // próxima variante do mesmo canal
+                } else if (kind == K_LIVE && liveTries < LIVE_RETRIES) {
+                    // sem outra variante: reconecta o mesmo canal
+                    liveTries++
+                    idx = 0
+                    showSignal("Reconectando sinal… $liveTries/$LIVE_RETRIES")
+                    retryRun?.let { ui.removeCallbacks(it) }
+                    val r = Runnable { retryRun = null; if (player === p) startCand(p, C.TIME_UNSET) }
+                    retryRun = r
+                    ui.postDelayed(r, 1200)
                 } else if (smartSwitch(true)) {
                     // 1080p com erro de mídia/decodificador: já está trocando o modo de reprodução (aviso na tela)
                 } else {
-                    err.text = "Não foi possível reproduzir.\n" + (error.message ?: "")
-                    err.visibility = View.VISIBLE
+                    if (kind == K_LIVE) liveGiveUp(p)
+                    else {
+                        err.text = "Não foi possível reproduzir.\n" + (error.message ?: "")
+                        err.visibility = View.VISIBLE
+                    }
                 }
             }
 
@@ -1012,10 +1042,10 @@ class PlayerActivity : Activity() {
         view.player = p
         view.resizeMode = modes[aspect]
         player = p
-        idx = if (resumeIdx in cands.indices) resumeIdx else freeRoute() ?: 0
+        idx = if (resumeIdx in cands.indices) resumeIdx else 0
         resumeIdx = -1
         prevState = Player.STATE_IDLE
-        val saved = if (kind != K_LIVE) Store.getPos(this, key) else 0L
+        val saved = if (kind != K_LIVE && !replay) Store.getPos(this, key) else 0L
         val startPos = when {
             resumeAt != C.TIME_UNSET -> resumeAt
             saved > 10_000 -> saved
@@ -1032,23 +1062,23 @@ class PlayerActivity : Activity() {
         ui.postDelayed(ticker, 500)
         ui.removeCallbacks(sleepRun)
         ui.postDelayed(sleepRun, 1000)
-        if (kind == K_LIVE) showBanner()
+        // o banner usa views que o onCreate ainda está montando: roda assim que ele terminar
+        if (kind == K_LIVE) ui.post { if (!isFinishing && !isDestroyed && player != null) showBanner() }
     }
 
     /** Buffer do anti-travas: quanto maior o nível, mais vídeo guarda antes de tocar e depois de uma travada. */
     private fun loadControl(af: Boolean): DefaultLoadControl {
         val b = DefaultLoadControl.Builder()
         if (!af) {
-            // anti-travas desligado: abre o mais rápido possível
-            if (kind == K_LIVE) b.setBufferDurationsMs(6000, 30000, 700, 2500) else b.setBufferDurationsMs(15000, 60000, 1000, 3000)
-            return b.build()
+            // anti-travas desligado: abre o mais rápido possível (mesmo buffer do player pré-aquecido)
+            return PlayerHandoff.fastLoadControl(kind == K_LIVE)
         }
         // troca inteligente, estágio 1 em diante: no mínimo o buffer equilibrado (nível 2 de 3), sem estourar a memória
         val lv = maxOf(level, if (smartStage >= 1) 1 else 0).coerceIn(0, 2)
         if (kind == K_LIVE) {
             val min = intArrayOf(25000, 30000, 40000)[lv]
             val max = intArrayOf(50000, 60000, 70000)[lv]
-            b.setBufferDurationsMs(min, max, intArrayOf(800, 1000, 1200)[lv], intArrayOf(5000, 7000, 10000)[lv])
+            b.setBufferDurationsMs(min, max, intArrayOf(800, 1000, 1200)[lv], intArrayOf(2500, 3000, 3500)[lv])
         } else {
             val min = intArrayOf(25000, 40000, 60000)[lv]
             val max = intArrayOf(60000, 90000, 120000)[lv]
@@ -1066,7 +1096,7 @@ class PlayerActivity : Activity() {
 
     /** Anota uma travada ou uma rajada de quadros perdidos; 3 em 1 minuto reforçam o anti-travas sozinho. */
     private fun noteTrouble() {
-        if (kind == K_LIVE || !Store.antiFreeze(this)) return   // ao vivo: engasgo curto não troca de rota
+        if (!Store.antiFreeze(this)) return
         val now = SystemClock.uptimeMillis()
         troubles.add(now)
         troubles.removeAll { now - it > 60000 }
@@ -1112,7 +1142,7 @@ class PlayerActivity : Activity() {
         if (st == Player.STATE_READY && p.playWhenReady) {
             val pos = p.currentPosition
             if (pos != lastPos) { lastPos = pos; posSince = now }
-            else if (now - posSince > RouteQueue.STALL_MS) { posSince = now; liveRecover(p) }
+            else if (now - posSince > 8000L) { posSince = now; liveRecover(p) }
         } else { lastPos = -1L; posSince = now }
         // 2) a transmissão acabou (lista/servidor encerrou o fluxo)
         if (st == Player.STATE_ENDED) {
@@ -1128,16 +1158,21 @@ class PlayerActivity : Activity() {
 
     /** Tudo falhou: em vez de deixar o canal parado, avisa no canto e começa uma nova rodada (link principal e reservas) em 15 s, sem parar. */
     private fun liveGiveUp(p: ExoPlayer) {
-        stopRoute(p)
-        showSignal("Sem sinal — tentando de novo em 15 s…")
         slowRun?.let { ui.removeCallbacks(it) }
+        slowRun = null
+        if (++rounds > 3) {
+            gaveUp = true
+            p.stop()
+            showSignal("Sem sinal — pressione OK para tentar de novo")
+            return
+        }
+        showSignal("Sem sinal — tentando de novo em 15 s…")
         val r = Runnable {
             slowRun = null
             if (player === p && kind == K_LIVE) {
-                RouteQueue.clear(triedUrls)
-                triedUrls.clear()
+                liveTries = 0
                 triedKeys.clear()
-                Session.catalog?.byKey?.get(key)?.let { url = it.url }   // volta ao link principal
+                Session.catalog?.byKey?.get(key)?.let { ChannelBackup.pick(this, it); url = it.url }
                 buildCands()
                 prevState = Player.STATE_IDLE
                 lastSeekAt = SystemClock.uptimeMillis()
@@ -1149,71 +1184,113 @@ class PlayerActivity : Activity() {
         ui.postDelayed(r, 15_000L)
     }
 
-    /** Encerra a sessão atual antes de abrir outra (o plano só permite 1 conexão). */
-    private fun stopRoute(p: ExoPlayer) {
-        p.stop()
-        p.clearMediaItems()
+    /** Canal preso carregando: reconecta o mesmo link até [LIVE_RETRIES] vezes; esgotado, vai para o link reserva. */
+    private fun liveRecover(p: ExoPlayer) {
+        if (liveTries < LIVE_RETRIES) {
+            liveTries++
+            showSignal("Reconectando sinal… $liveTries/$LIVE_RETRIES")
+            lastSeekAt = SystemClock.uptimeMillis()   // a reconexão em si não conta como travada
+            prevState = Player.STATE_IDLE
+            startCand(p, C.TIME_UNSET)   // mesmo stream; prepare() + play() sem fechar a tela
+        } else if (!switchToBackup(p)) {
+            liveGiveUp(p)
+        }
+    }
+
+    /**
+     * Troca para outra fonte do MESMO canal (nome-base igual na lista, ignorando FHD/HD/SD/4K/H265/[ALT]/[RESERVA]/servidor).
+     * Mantém o canal na tela (número, nome, favoritos); só o link de reprodução muda. false = não há mais link reserva.
+     */
+    private fun switchToBackup(p: ExoPlayer): Boolean {
+        if (kind != K_LIVE) return false
+        val x = Session.catalog?.byKey?.get(key) ?: return false
+        val cur = ChannelBackup.current(x, url)
+        if (cur != null) triedKeys.add(cur.key)
+        val alt = ChannelBackup.next(x, triedKeys) ?: return false
+        if (cur != null) ChannelBackup.fail(cur)
+        triedKeys.add(alt.key)
+        playVariant(p, x, alt)
+        showSignal("Alternando para ${alt.label}", true)
+        return true
+    }
+
+    /** Mesmo player (uma conexão só): troca apenas o link. */
+    private fun playVariant(p: ExoPlayer, x: Item, v: Variant) {
+        retryRun?.let { ui.removeCallbacks(it) }
+        retryRun = null
+        url = v.url
+        x.url = v.url
+        buildCands()
+        liveTries = 0
         bufSince = 0L
         readySince = 0L
-        lastPos = -1L
+        triedHls = false
+        prevState = Player.STATE_IDLE
+        lastSeekAt = SystemClock.uptimeMillis()
+        err.visibility = View.GONE
+        startCand(p, C.TIME_UNSET)
+        liveTech.text = techText()
     }
 
-    /** Primeira rota da fila que ainda não foi usada e não está de castigo; null se não há. */
-    private fun freeRoute(): Int? {
-        val now = SystemClock.uptimeMillis()
-        return cands.indices.firstOrNull { i ->
-            val u = cands[i].localConfiguration?.uri?.toString().orEmpty()
-            u !in triedUrls && !RouteQueue.cooling(u, now)
-        }
+    // ---------- timeshift no ao vivo ----------
+    private fun canDvr(p: ExoPlayer) = p.isCurrentMediaItemLive && p.isCurrentMediaItemSeekable && p.duration > 20_000
+
+    private fun behindMs(): Long {
+        val p = player ?: return 0L
+        if (!timeshift || p.currentTimeline.isEmpty) return 0L
+        val w = p.currentTimeline.getWindow(p.currentMediaItemIndex, Timeline.Window())
+        return (w.defaultPositionMs - p.currentPosition).coerceAtLeast(0L)
     }
 
-    /** Nível 2: outro canal equivalente da lista (FHD/HD/SD/ALT). Devolve a rota a usar. */
-    private fun nextEquivalent(): Int? {
-        val cat = Session.catalog ?: return null
-        val cur = cat.byKey[key] ?: return null
-        triedKeys.add(key)
-        while (true) {
-            val alt = ChannelBackup.next(cat, cur, triedKeys) ?: return null
-            triedKeys.add(alt.key)
-            url = alt.url
-            buildCands()
-            freeRoute()?.let { return it }
-        }
-    }
-
-    /** Falha real no canal ao vivo: passa para a próxima candidata (nível 1 e depois nível 2). */
-    private fun liveRecover(p: ExoPlayer) {
-        if (retryRun != null || slowRun != null) return   // já há uma troca a caminho
-        val failed = cands.getOrNull(idx)?.localConfiguration?.uri?.toString().orEmpty()
-        triedUrls.add(failed)
-        RouteQueue.fail(failed, SystemClock.uptimeMillis())
-        stopRoute(p)
-        var backup = false
-        var next = freeRoute()
-        if (next == null) {
-            next = nextEquivalent()
-            backup = next != null
-        }
-        if (next == null) {
-            liveGiveUp(p)
+    private fun liveSeek(d: Long) {
+        val p = player ?: return
+        if (!canDvr(p)) {
+            // o .ts não tem histórico: tenta uma vez o HLS do mesmo canal
+            if (d < 0 && !triedHls && idx == 0 && cands.size > 1) {
+                triedHls = true
+                idx = 1
+                lastSeekAt = SystemClock.uptimeMillis()
+                startCand(p, C.TIME_UNSET)
+                flashHint("Verificando histórico… aperte voltar de novo")
+            } else flashHint("Este canal não permite voltar")
             return
         }
-        idx = next
-        val u = cands[idx].localConfiguration?.uri?.toString().orEmpty()
-        val tipo = (if (RouteQueue.isHls(u)) "HLS" else "TS") + (if (u.contains("raidenplay2.top")) " · DNS 2" else "")
-        showSignal(if (backup) "Alternando rota (sinal reserva · $tipo)…" else "Alternando rota ($tipo)…", backup)
-        err.visibility = View.GONE
-        val r = Runnable {
-            retryRun = null
-            if (player === p) {
-                lastSeekAt = SystemClock.uptimeMillis()
-                prevState = Player.STATE_IDLE
-                startCand(p, C.TIME_UNSET)
-                liveTech.text = techText()
-            }
-        }
-        retryRun = r
-        ui.postDelayed(r, RouteQueue.SWITCH_DELAY_MS)   // dá tempo de o servidor liberar a conexão anterior
+        val edge = p.currentTimeline.getWindow(p.currentMediaItemIndex, Timeline.Window()).defaultPositionMs
+        val t = (p.currentPosition + d).coerceAtLeast(0L)
+        if (d > 0 && t >= edge - 3000) { goLive(); return }
+        timeshift = true
+        p.seekTo(t)
+        flashHint(if (d > 0) "▶▶  +${d / 1000}s" else "◀◀  −${-d / 1000}s")
+    }
+
+    private fun goLive() {
+        val p = player ?: return
+        timeshift = false
+        liveBtn.visibility = View.GONE
+        lastSeekAt = SystemClock.uptimeMillis()
+        if (canDvr(p)) { p.seekToDefaultPosition(); p.play() } else startCand(p, C.TIME_UNSET)
+    }
+
+    private fun updateLiveButton(p: ExoPlayer) {
+        if (!this::liveBtn.isInitialized) return
+        val s = behindMs() / 1000
+        if (timeshift && s < 3 && p.isPlaying && SystemClock.uptimeMillis() - lastSeekAt > 3000) timeshift = false
+        liveBtn.visibility = if (timeshift) View.VISIBLE else View.GONE
+        liveBtn.text = "● IR AO VIVO  −${s}s   (OK)"
+    }
+
+    private fun chooseVariant(label: String) {
+        closePanels()
+        val p = player ?: return
+        val x = Session.catalog?.byKey?.get(key) ?: return
+        Store.setQuality(this, x.key, label)
+        x.variants.firstOrNull { it.label == label }?.let { ChannelBackup.clearFail(it) }
+        val v = ChannelBackup.pick(this, x) ?: return
+        triedKeys.clear()
+        rounds = 0
+        gaveUp = false
+        playVariant(p, x, v)
+        showSignal("Qualidade: ${v.label}", true)
     }
 
     /** Vídeo em 1080p (ou maior) tocando agora. */
@@ -1338,7 +1415,8 @@ class PlayerActivity : Activity() {
                     .build()
             ).build()
         }
-        stopRoute(p)
+        timeshift = false
+        gaveUp = false
         p.setMediaItem(mi, pos)
         p.prepare()
         p.playWhenReady = true
@@ -1368,7 +1446,7 @@ class PlayerActivity : Activity() {
 
     private fun save() {
         val p = player ?: return
-        if (kind == K_LIVE) return
+        if (kind == K_LIVE || replay) return
         val pos = p.currentPosition
         val dur = p.duration
         if (dur > 0 && pos > dur * 0.95) {
@@ -1435,9 +1513,9 @@ class PlayerActivity : Activity() {
         btnWrap.visibility = if (btnMode && !live) View.VISIBLE else View.GONE   // opções de baixo: só depois do 2º ▼
         val showPlot = big && plotTv.text.isNotEmpty()
         plotTv.visibility = if (showPlot) View.VISIBLE else View.GONE
-        badgeRow.visibility = if (big) View.VISIBLE else View.GONE
+        badgeRow.visibility = if (big && !replay) View.VISIBLE else View.GONE
         centerPause.visibility = if (paused && !live) View.VISIBLE else View.GONE
-        if (big) fillBadges()
+        if (big && !replay) fillBadges()
     }
 
     /** Classificação, qualidade, áudio e gêneros (TMDB + o que está tocando agora). */
@@ -1792,7 +1870,8 @@ class PlayerActivity : Activity() {
 
     // ---------- canais ao vivo ----------
     private fun liveList(): List<Item> =
-        Session.liveGroups().firstOrNull { it.first == grp }?.second ?: Session.catalog?.live ?: emptyList()
+        Store.liveGroups(this).firstOrNull { it.first == grp }?.second?.takeIf { it.isNotEmpty() }
+            ?: Session.catalog?.live ?: emptyList()
 
     private fun zap(d: Int) {
         val list = liveList()
@@ -1803,6 +1882,10 @@ class PlayerActivity : Activity() {
     }
 
     private fun playItem(x: Item) {
+        ChannelBackup.pick(this, x)
+        rounds = 0
+        gaveUp = false
+        triedHls = false
         key = x.key
         title = x.title
         poster = x.poster
@@ -1811,11 +1894,8 @@ class PlayerActivity : Activity() {
         buildCands()
         err.visibility = View.GONE
         // canal novo (zapping): zera reconexões e a lista de links reserva já usados
+        liveTries = 0
         triedKeys.clear()
-        triedUrls.clear()
-        retryRun?.let { ui.removeCallbacks(it) }
-        retryRun = null
-        idx = freeRoute() ?: 0
         sigBackup = false
         slowRun?.let { ui.removeCallbacks(it) }
         slowRun = null
@@ -1840,13 +1920,15 @@ class PlayerActivity : Activity() {
         ui.postDelayed(hideBanner, 8000)
         val inf = Session.info
         val x = Session.catalog?.byKey?.get(key)
-        if (inf != null && inf.type == "xtream" && x != null) {
+        if (inf != null && x != null) {
             val k = key
-            Net.extra.execute {
-                try {
-                    val e = Loader.epgList(inf, x, 3)
-                    ui.post { if (k == key) showLiveEpg(e) }
-                } catch (ex: Exception) {
+            val app = applicationContext
+            EpgCache.exec.execute {
+                val old = EpgCache.cached(app, inf, x, 3)
+                if (old != null) ui.post { if (k == key) showLiveEpg(old) }
+                if (old == null || EpgCache.isStale(app, inf, x)) {
+                    val e = EpgCache.fetch(app, inf, x, 3)
+                    if (e != null) ui.post { if (k == key) showLiveEpg(e) }
                 }
             }
         }
@@ -1910,11 +1992,11 @@ class PlayerActivity : Activity() {
     }
 
     private fun openChannelPanel() {
-        val groups = Session.liveGroups()
+        val groups = Store.liveGroups(this)
         if (groups.isEmpty()) return
         hideLiveInfo()
         var gi = groups.indexOfFirst { it.first == grp }
-        if (gi < 0) gi = 0
+        if (gi < 0 || groups[gi].second.isEmpty()) gi = groups.indexOfFirst { it.second.isNotEmpty() }.coerceAtLeast(0)
         panelGroup = gi
         catAd.setItems(groups.size, { groups[it].first }, gi)
         fillChannels(gi)
@@ -1929,14 +2011,14 @@ class PlayerActivity : Activity() {
     }
 
     private fun fillChannels(gi: Int) {
-        val groups = Session.liveGroups()
+        val groups = Store.liveGroups(this)
         if (gi !in groups.indices) return
         val list = groups[gi].second
         chAd.setItems(list, key)
     }
 
     private fun chooseChannel(i: Int) {
-        val groups = Session.liveGroups()
+        val groups = Store.liveGroups(this)
         if (panelGroup !in groups.indices) return
         val list = groups[panelGroup].second
         if (i !in list.indices) return
@@ -2148,7 +2230,7 @@ class PlayerActivity : Activity() {
 
     /** Troca o nome em texto pela arte do nome (TMDB) quando existir; a série usa o nome da série, não o do episódio. */
     private fun updateTitleLogo() {
-        if (kind == K_LIVE) { titleLogo.visibility = View.GONE; titleTv.visibility = View.VISIBLE; return }
+        if (kind == K_LIVE || replay) { titleLogo.visibility = View.GONE; titleTv.visibility = View.VISIBLE; return }
         val name = if (kind == K_SERIES) Session.queueTitle.ifEmpty { title } else title
         if (name == logoName) return   // já é o logo (ou o texto) deste título
         logoName = name
@@ -2187,7 +2269,7 @@ class PlayerActivity : Activity() {
         epTv.visibility = if (ep.isEmpty()) View.GONE else View.VISIBLE
         plotTv.text = plot
         plotTv.visibility = if (plot.isEmpty()) View.GONE else View.VISIBLE
-        infoLabel.text = if (kind == K_SERIES) "•  SÉRIE" else "•  FILME"
+        infoLabel.text = if (replay) "•  REPLAY" else if (kind == K_SERIES) "•  SÉRIE" else "•  FILME"
         infoLabel.visibility = if (kind == K_LIVE) View.GONE else View.VISIBLE
         if (this::nextEpBtn.isInitialized) nextEpBtn.visibility = if (kind == K_SERIES && nextEpisode() != null) View.VISIBLE else View.GONE
         if (this::epBtn.isInitialized) epBtn.visibility = if (kind == K_SERIES && Session.queue.isNotEmpty()) View.VISIBLE else View.GONE
@@ -2280,6 +2362,16 @@ class PlayerActivity : Activity() {
 
     private fun videoMenu(): List<Pair<String, () -> Unit>> {
         val items = ArrayList<Pair<String, () -> Unit>>()
+        val x = if (kind == K_LIVE) Session.catalog?.byKey?.get(key) else null
+        if (x != null && x.variants.size > 1) {
+            val saved = Store.channelQuality(this, x.key)
+            items.add(Pair(mark(saved.isEmpty()) + "Automática", { chooseVariant("") }))
+            for (v in x.variants.sortedBy { it.rank }) {
+                val playing = if (v.url == url) "  • tocando" else ""
+                items.add(Pair(mark(saved == v.label) + v.label + playing, { chooseVariant(v.label) }))
+            }
+            return items
+        }
         items.add(Pair(mark(!hasOverride(C.TRACK_TYPE_VIDEO)) + "Automática", { autoTrack(C.TRACK_TYPE_VIDEO) }))
         val seen = HashSet<Int>()
         for (t in tracksOf(C.TRACK_TYPE_VIDEO).sortedByDescending { it.f.height }) {
@@ -2336,7 +2428,8 @@ class PlayerActivity : Activity() {
         val items = ArrayList<Pair<String, () -> Unit>>()
         val vt = tracksOf(C.TRACK_TYPE_VIDEO)
         val sel = vt.firstOrNull { it.g.isTrackSelected(it.i) }
-        val q = if (!hasOverride(C.TRACK_TYPE_VIDEO)) "Automática" else (if (sel != null) sel.f.height.toString() + "p" else "—")
+        val variant = ChannelBackup.current(Session.catalog?.byKey?.get(key), url)
+        val q = if (kind == K_LIVE && variant != null) variant.label else if (!hasOverride(C.TRACK_TYPE_VIDEO)) "Automática" else (if (sel != null) sel.f.height.toString() + "p" else "—")
         items.add(Pair("Qualidade: $q", { showMenu("Qualidade", videoMenu()) }))
         val af = Store.antiFreeze(this)
         items.add(Pair("Anti-travas: " + (if (af) "LIGADO (nível " + (level + 1) + " de 3)" else "DESLIGADO"), { showMenu("Anti-travas", antiMenu()) }))
@@ -2441,13 +2534,20 @@ class PlayerActivity : Activity() {
         // segurar o botão só repete as setas ◀ ▶ (voltar/avançar); o resto vale uma vez só
         if (ev.repeatCount > 0 && !isArrowLR) return true
         when (code) {
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> if (!live) seek(-10_000)
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> if (!live) seek(10_000)
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND ->
+                if (!live) seek(-10_000) else liveSeek(if (code == KeyEvent.KEYCODE_MEDIA_REWIND) -30_000L else -10_000L)
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ->
+                if (!live) seek(10_000) else if (timeshift) liveSeek(10_000L)
+                else if (code == KeyEvent.KEYCODE_DPAD_RIGHT && ev.repeatCount == 0) showMenu("Qualidade", videoMenu())
             KeyEvent.KEYCODE_DPAD_UP -> if (live) zap(-1) else peekInfo()
             KeyEvent.KEYCODE_DPAD_DOWN -> if (live) zap(1) else if (controls.visibility == View.VISIBLE && downArmed) enterButtons() else { downArmed = true; showControls() }
             KeyEvent.KEYCODE_MENU -> openOptions()
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> togglePlay()
-            else -> if (live) { if (liveBar.visibility == View.VISIBLE) openChannelPanel() else showBanner() } else togglePlay()
+            else -> if (live) {
+                if (gaveUp) Session.catalog?.byKey?.get(key)?.let { playItem(it) }
+                else if (timeshift) goLive()
+                else if (liveBar.visibility == View.VISIBLE) openChannelPanel() else showBanner()
+            } else togglePlay()
         }
         return true
     }

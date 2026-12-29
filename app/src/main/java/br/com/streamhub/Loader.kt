@@ -145,6 +145,7 @@ object Loader {
             for (l in listOf(cat.live, cat.movies, cat.series)) l.removeAll { bad.getOrPut(it.group) { adult.containsMatchIn(it.group) } }
         }
         dedupe(cat)
+        ChannelBackup.merge(c, info.id, cat)
         cat.index()
         return cat
     }
@@ -204,9 +205,11 @@ object Loader {
 
         forEachObj(liveF) { o ->
             val id = o["stream_id"] ?: ""
-            cat.live.add(Item(info.id + "|0|" + id, K_LIVE, id, o["name"] ?: "", o["stream_icon"] ?: "",
+            val ch = Item(info.id + "|0|" + id, K_LIVE, id, o["name"] ?: "", o["stream_icon"] ?: "",
                 liveC[o["category_id"] ?: ""] ?: "Sem categoria",
-                "$b/live/$u/$p/$id.m3u8", epgId = o["epg_channel_id"] ?: ""))
+                "$b/live/$u/$p/$id.m3u8", epgId = o["epg_channel_id"] ?: "")
+            if (o["tv_archive"] == "1") ch.archiveDays = (o["tv_archive_duration"]?.toIntOrNull() ?: 1).coerceAtLeast(1)
+            cat.live.add(ch)
         }
         files[2]?.let { f ->
             try {
@@ -464,6 +467,10 @@ object Loader {
     /** Programa de agora e os próximos, com horário de início e fim (em segundos). */
     fun epgList(info: ListInfo, item: Item, limit: Int = 3): List<EpgNow> {
         val o = JSONObject(Net.get(api(info) + "&action=get_short_epg&stream_id=" + enc(item.id) + "&limit=" + limit))
+        return parseEpg(o)
+    }
+
+    fun parseEpg(o: JSONObject): List<EpgNow> {
         val a = o.optJSONArray("epg_listings") ?: return emptyList()
         val out = ArrayList<EpgNow>()
         for (i in 0 until a.length()) {
@@ -477,6 +484,37 @@ object Loader {
             out.add(EpgNow(t.trim(), s, en))
         }
         return out
+    }
+
+    /** Guia com histórico (catch-up): programas gravados dentro do prazo, o atual e os próximos, em ordem. Só em thread de fundo. */
+    fun archiveList(info: ListInfo, item: Item): List<Replay> {
+        val o = JSONObject(Net.get(api(info) + "&action=get_simple_data_table&stream_id=" + enc(item.id)))
+        val a = o.optJSONArray("epg_listings") ?: return emptyList()
+        val now = System.currentTimeMillis() / 1000
+        val oldest = now - item.archiveDays * 86400L
+        val out = ArrayList<Replay>()
+        for (i in 0 until a.length()) {
+            val e = a.optJSONObject(i) ?: continue
+            val start = e.optString("start_timestamp").toLongOrNull() ?: continue
+            val end = e.optString("stop_timestamp").toLongOrNull() ?: continue
+            val serverStart = e.optString("start")   // hora do SERVIDOR: é a que o endereço de replay espera
+            val saved = e.optString("has_archive") == "1" && start >= oldest && serverStart.length >= 16
+            if (end <= now && !saved) continue
+            val raw = e.optString("title")
+            val title = try { String(Base64.decode(raw, Base64.DEFAULT), Charsets.UTF_8) } catch (x: Exception) { raw }
+            out.add(Replay(title.trim(), start, end, serverStart, saved))
+        }
+        out.sortBy { it.start }
+        val firstFuture = out.indexOfFirst { it.start > now }
+        return if (firstFuture >= 0) out.take(firstFuture + 6) else out
+    }
+
+    /** Endereço de replay do Xtream: /timeshift/usuário/senha/minutos/AAAA-MM-DD:HH-mm/canal.m3u8 */
+    fun timeshiftUrl(info: ListInfo, item: Item, r: Replay): String {
+        val s = r.serverStart
+        val at = s.substring(0, 10) + ":" + s.substring(11, 13) + "-" + s.substring(14, 16)
+        val min = ((r.end - r.start + 59) / 60).coerceAtLeast(1)
+        return base(info) + "/timeshift/" + enc(info.user) + "/" + enc(info.pass) + "/" + min + "/" + at + "/" + item.id + ".m3u8"
     }
 
     private fun epgTs(s: String): Long = try {
@@ -499,6 +537,9 @@ object Loader {
         return out
     }
 }
+
+/** Um programa do guia com histórico. [saved] = o servidor guardou a gravação. */
+class Replay(val title: String, val start: Long, val end: Long, val serverStart: String, val saved: Boolean)
 
 /** Um programa do guia: título, início e fim em segundos (0 = não informado). */
 class EpgNow(val title: String, val start: Long, val end: Long) {
