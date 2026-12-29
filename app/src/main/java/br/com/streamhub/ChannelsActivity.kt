@@ -250,14 +250,6 @@ class ChannelsActivity : Activity() {
         logo.adjustViewBounds = true
         logo.setPadding(dp(6f), 0, 0, dp(6f))
         left.addView(logo, LinearLayout.LayoutParams(Ui.WRAP, head))
-        listOf("📺 Agora na TV", "⚽ Jogos de Hoje", "🌟 Principais").forEachIndexed { i, nome ->
-            val aba = actionBtn(R.drawable.si_play, nome, false)
-            aba.icon.visibility = View.GONE
-            aba.label.setPadding(0, 0, 0, 0)
-            aba.root.setPadding(dp(6f), dp(7f), dp(6f), dp(7f))
-            aba.root.setOnClickListener { player?.stop(); previewKey = ""; previewItem = null; paintPlaying(); updateHint(); Telas.abrir(this, i) }
-            left.addView(aba.root, LinearLayout.LayoutParams(Ui.MATCH, Ui.WRAP).apply { bottomMargin = dp(5f) })
-        }
         val catPanel = FrameLayout(this)
         catPanel.background = sh(0x14FFFFFF, 18f, 0x22FFFFFF, 1f)
         catRv = RecyclerView(this)
